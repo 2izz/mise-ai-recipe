@@ -7,7 +7,7 @@ cd /d "%~dp0backend"
 echo.
 echo  =========================================================
 echo    Mise AI Video Recipe Extractor Backend
-echo    FastAPI + yt-dlp + Gemini 2.5 Flash
+echo    FastAPI + yt-dlp + Gemini 3.5 Flash-Lite
 echo  =========================================================
 echo.
 

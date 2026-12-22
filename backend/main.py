@@ -123,6 +123,6 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             hasSubtitles=bool(video_data.timestamped_subtitles),
             hasAudio=bool(video_data.audio_bytes),
             warnings=video_data.warnings,
-            extractorNote=f"Extracted via yt-dlp ({source_summary}) & Gemini 2.5 Flash!",
+            extractorNote=f"Extracted via yt-dlp ({source_summary}) & Gemini 3.5 Flash-Lite!",
         ),
     )

@@ -1,6 +1,6 @@
 # Mise AI Video Recipe Extractor Backend
 
-Lightweight Python **FastAPI** server powered by **`yt-dlp`** and **Gemini 2.5 Flash Structured Output** (`x-goog-api-key` header).
+Lightweight Python **FastAPI** server powered by **`yt-dlp`** and **Gemini 3.5 Flash-Lite Structured Output** (`x-goog-api-key` header).
 
 ## One-Click Start (Windows)
 Double-click `start_backend.bat` in the project root. On first launch it automatically creates `backend/.venv`, installs dependencies from `requirements.txt`, prints your laptop's local Wi-Fi IP for phone testing, and launches the server on port `8000`.

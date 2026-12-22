@@ -1,7 +1,7 @@
 """Gemini API Structured Output client using the x-goog-api-key header.
 
 Sends video metadata, description/caption, timestamped subtitle cues, and
-optional audio/video media to Gemini 2.5 Flash to produce the exact Recipe JSON
+optional audio/video media to Gemini 3.5 Flash-Lite to produce the exact Recipe JSON
 schema consumed by the Flutter app.
 """
 
@@ -18,7 +18,7 @@ from extractor import ExtractedVideoData, format_mmss
 
 GEMINI_GENERATE_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-2.5-flash:generateContent"
+    "gemini-3.5-flash-lite:generateContent"
 )
 GEMINI_UPLOAD_URL = (
     "https://generativelanguage.googleapis.com/upload/v1beta/files"
@@ -353,7 +353,7 @@ async def extract_recipe_with_gemini(
     api_key: str,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Calls Gemini 2.5 Flash Structured Output using x-goog-api-key header."""
+    """Calls Gemini 3.5 Flash-Lite Structured Output using x-goog-api-key header."""
     clean_key = api_key.strip()
     if not clean_key:
         raise ValueError("Missing Gemini API key.")

@@ -144,7 +144,7 @@ Instructions:
               'durationSeconds': 42,
               'hasSubtitles': true,
               'hasAudio': true,
-              'extractorNote': 'Extracted via yt-dlp (audio + subtitles) & Gemini 2.5 Flash!',
+              'extractorNote': 'Extracted via yt-dlp (audio + subtitles) & Gemini 3.5 Flash-Lite!',
             },
           }),
           200,

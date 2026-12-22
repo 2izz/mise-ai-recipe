@@ -218,7 +218,7 @@ Instructions:
                       Text('Smart AI Importer', style: theme.textTheme.headlineSmall),
                       Text(
                         app.hasGeminiKey
-                            ? 'Connected to Gemini 2.5 Flash Structured Output'
+                            ? 'Connected to Gemini 3.5 Flash-Lite Structured Output'
                             : 'Offline Smart Extractor ready • Add Gemini key in Settings',
                         style: theme.textTheme.bodySmall,
                       ),

@@ -268,7 +268,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                'Paste your Google AI Studio Gemini API key to extract recipes with gemini-2.5-flash JSON schema output. Without a key, the smart local parser works offline.',
+                'Paste your Google AI Studio Gemini API key to extract recipes with gemini-3.5-flash-lite JSON schema output. Without a key, the smart local parser works offline.',
                 style: theme.textTheme.bodySmall,
               ),
               const SizedBox(height: 12),

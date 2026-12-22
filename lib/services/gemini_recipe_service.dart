@@ -255,7 +255,7 @@ class GeminiRecipeService {
             usedBackendExtractor: true,
             statusNote: (meta['extractorNote']?.toString().isNotEmpty == true)
                 ? meta['extractorNote'].toString()
-                : 'Extracted via yt-dlp backend & Gemini 2.5 Flash ✨',
+                : 'Extracted via yt-dlp backend & Gemini 3.5 Flash-Lite ✨',
           );
         } else {
           String detail = 'HTTP ${res.statusCode}';
@@ -293,8 +293,8 @@ class GeminiRecipeService {
           recipe: recipe,
           usedLiveGemini: true,
           statusNote: backendFailureNote != null
-              ? 'Extracted with Gemini 2.5 Flash directly ($backendFailureNote).'
-              : 'Extracted with Gemini 2.5 Flash structured output.',
+              ? 'Extracted with Gemini 3.5 Flash-Lite directly ($backendFailureNote).'
+              : 'Extracted with Gemini 3.5 Flash-Lite structured output.',
         );
       } catch (e) {
         onStageChanged?.call(ImportStage.mappingTimestamps);
@@ -355,7 +355,7 @@ class GeminiRecipeService {
         return RecipeImportResult(
           recipe: recipe,
           usedLiveGemini: true,
-          statusNote: 'Structured with Gemini 2.5 Flash.',
+          statusNote: 'Structured with Gemini 3.5 Flash-Lite.',
         );
       } catch (e) {
         onStageChanged?.call(ImportStage.mappingTimestamps);
@@ -396,7 +396,7 @@ class GeminiRecipeService {
     void Function()? onMappingStage,
   }) async {
     final uri = Uri.parse(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
     );
 
     final body = {
