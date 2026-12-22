@@ -386,6 +386,95 @@ class GeminiRecipeService {
     );
   }
 
+  static String _stripJsonFences(String text) {
+    var cleaned = text.trim();
+    if (cleaned.startsWith('```')) {
+      final lines = cleaned.split('\n');
+      if (lines.isNotEmpty && lines.first.trim().startsWith('```')) {
+        lines.removeAt(0);
+      }
+      if (lines.isNotEmpty && lines.last.trim() == '```') {
+        lines.removeLast();
+      }
+      cleaned = lines.join('\n').trim();
+    }
+    return cleaned;
+  }
+
+  static String _formatGeminiDiagnostic(
+    Map<String, dynamic> envelope,
+    String rawBody,
+    String reason,
+  ) {
+    final candidates = envelope['candidates'] as List<dynamic>? ?? [];
+    final first = candidates.isNotEmpty && candidates.first is Map
+        ? Map<String, dynamic>.from(candidates.first as Map)
+        : const <String, dynamic>{};
+    final finishReason = first['finishReason']?.toString() ?? 'UNKNOWN';
+    final feedback = envelope['promptFeedback'] is Map
+        ? Map<String, dynamic>.from(envelope['promptFeedback'] as Map)
+        : const <String, dynamic>{};
+    final blockReason = feedback['blockReason']?.toString();
+
+    final details = <String>['finishReason=$finishReason'];
+    if (blockReason != null && blockReason.isNotEmpty) {
+      details.add('blockReason=$blockReason');
+    }
+    final normalizedBody = rawBody.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (normalizedBody.isNotEmpty) {
+      final snippet = normalizedBody.length > 350
+          ? normalizedBody.substring(0, 350)
+          : normalizedBody;
+      details.add('body=$snippet');
+    }
+    return '$reason [${details.join(' | ')}]';
+  }
+
+  /// Extracts concatenated non-thought JSON text from candidates[0].content.parts.
+  static String extractNonThoughtJsonText(
+    Map<String, dynamic> envelope,
+    String rawBody,
+  ) {
+    final candidates = envelope['candidates'] as List<dynamic>? ?? [];
+    if (candidates.isEmpty || candidates.first is! Map) {
+      throw Exception(
+        _formatGeminiDiagnostic(
+          envelope,
+          rawBody,
+          'Gemini API returned no recipe candidates.',
+        ),
+      );
+    }
+
+    final first = Map<String, dynamic>.from(candidates.first as Map);
+    final content = first['content'] is Map
+        ? Map<String, dynamic>.from(first['content'] as Map)
+        : const <String, dynamic>{};
+    final parts = content['parts'] as List<dynamic>? ?? [];
+
+    final nonThoughtChunks = <String>[];
+    for (final rawPart in parts) {
+      if (rawPart is! Map) continue;
+      if (rawPart['thought'] == true) continue;
+      final textVal = rawPart['text']?.toString();
+      if (textVal != null && textVal.trim().isNotEmpty) {
+        nonThoughtChunks.add(textVal);
+      }
+    }
+
+    final jsonText = _stripJsonFences(nonThoughtChunks.join());
+    if (jsonText.isEmpty) {
+      throw Exception(
+        _formatGeminiDiagnostic(
+          envelope,
+          rawBody,
+          'Gemini API returned an empty recipe payload.',
+        ),
+      );
+    }
+    return jsonText;
+  }
+
   Future<Recipe> _callGeminiStructuredOutput({
     required String apiKey,
     required String prompt,
@@ -399,47 +488,79 @@ class GeminiRecipeService {
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
     );
 
-    final body = {
-      'contents': [
-        {
-          'role': 'user',
-          'parts': [
-            {'text': prompt},
-          ],
-        },
-      ],
-      'generationConfig': {
+    Map<String, dynamic> buildRequestBody({required bool includeThinking}) {
+      final genConfig = <String, dynamic>{
         'temperature': 0.25,
+        'maxOutputTokens': 8192,
         'responseMimeType': 'application/json',
         'responseSchema': _geminiRecipeJsonSchema(),
-      },
+      };
+      if (includeThinking) {
+        genConfig['thinkingConfig'] = {'thinkingBudget': 0};
+      }
+      return {
+        'contents': [
+          {
+            'role': 'user',
+            'parts': [
+              {'text': prompt},
+            ],
+          },
+        ],
+        'generationConfig': genConfig,
+      };
+    }
+
+    final headers = {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
     };
 
-    final response = await _client
+    var response = await _client
         .post(
           uri,
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body: jsonEncode(body),
+          headers: headers,
+          body: jsonEncode(buildRequestBody(includeThinking: true)),
         )
-        .timeout(const Duration(seconds: 35));
+        .timeout(const Duration(seconds: 45));
+
+    // Retry once without thinkingConfig if the model rejects that parameter
+    if (response.statusCode == 400 &&
+        (response.body.toLowerCase().contains('thinkingconfig') ||
+            response.body.toLowerCase().contains('thinkingbudget'))) {
+      response = await _client
+          .post(
+            uri,
+            headers: headers,
+            body: jsonEncode(buildRequestBody(includeThinking: false)),
+          )
+          .timeout(const Duration(seconds: 45));
+    }
 
     onMappingStage?.call();
 
     if (response.statusCode != 200) {
-      throw Exception('HTTP ${response.statusCode}');
+      final snippet = response.body.length > 300
+          ? response.body.substring(0, 300)
+          : response.body;
+      throw Exception('HTTP ${response.statusCode}: $snippet');
     }
 
     final envelope = jsonDecode(response.body) as Map<String, dynamic>;
-    final candidates = envelope['candidates'] as List<dynamic>? ?? [];
-    if (candidates.isEmpty) {
-      throw Exception('No response candidates');
+    final jsonText = extractNonThoughtJsonText(envelope, response.body);
+
+    Map<String, dynamic> parsed;
+    try {
+      parsed = jsonDecode(jsonText) as Map<String, dynamic>;
+    } catch (e) {
+      throw Exception(
+        _formatGeminiDiagnostic(
+          envelope,
+          response.body,
+          'Gemini API returned invalid JSON ($e).',
+        ),
+      );
     }
-    final parts = (candidates.first['content']?['parts'] as List<dynamic>?) ?? [];
-    final jsonText = parts.map((p) => p['text'] ?? '').join();
-    final parsed = jsonDecode(jsonText) as Map<String, dynamic>;
 
     return _mapGeminiJsonToRecipe(
       parsed,

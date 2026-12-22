@@ -216,3 +216,101 @@ def test_extract_video_endpoint_end_to_end() -> None:
     assert body["metadata"]["platform"] == "youtube"
     assert body["metadata"]["hasAudio"] is True
     assert body["metadata"]["hasSubtitles"] is True
+
+
+@pytest.mark.anyio
+async def test_gemini_client_skips_thought_parts_and_sets_tokens_and_thinking_config() -> None:
+    captured_body: dict[str, Any] = {}
+    sample_recipe = {
+        "title": "Matcha Pancake Stack",
+        "subtitle": "Fluffy café soufflé pancakes.",
+        "coverEmoji": "🥞",
+        "prepMinutes": 10,
+        "cookMinutes": 10,
+        "difficulty": "medium",
+        "servings": 2,
+        "servingUnit": "stacks",
+        "categories": ["Baking", "Desserts"],
+        "ingredients": [
+            {"name": "Cake flour", "quantity": 0.5, "unit": "cup", "grams": 60, "aisle": "Baking"}
+        ],
+        "steps": [
+            {
+                "stepNumber": 1,
+                "title": "Fold Batter",
+                "instruction": "Fold {{amt:0.5|cup|60|cake flour}} gently.",
+                "timestampStartSeconds": 0,
+                "timestampEndSeconds": 12,
+                "timers": [],
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_body.update(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "Let me analyze the video recipe carefully..."},
+                                {"text": json.dumps(sample_recipe)},
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as mock_http:
+        video = ExtractedVideoData(
+            url="https://www.tiktok.com/@cafe/video/777",
+            platform="tiktok",
+            title="Matcha Pancakes",
+            creator="@cafe",
+        )
+        recipe = await extract_recipe_with_gemini(video, api_key="KEY", http_client=mock_http)
+
+    gen_cfg = captured_body["generationConfig"]
+    assert gen_cfg["maxOutputTokens"] >= 4096
+    assert gen_cfg["thinkingConfig"] == {"thinkingBudget": 0}
+    assert recipe["title"] == "Matcha Pancake Stack"
+
+
+@pytest.mark.anyio
+async def test_gemini_client_empty_payload_includes_finish_reason_and_ytdlp_context() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "MAX_TOKENS",
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "Thinking ran out of tokens..."},
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as mock_http:
+        video = ExtractedVideoData(
+            url="https://www.instagram.com/reel/ABC/",
+            platform="instagram",
+            warnings=["Audio download unavailable"],
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            await extract_recipe_with_gemini(video, api_key="KEY", http_client=mock_http)
+
+    msg = str(exc_info.value)
+    assert "empty recipe payload" in msg
+    assert "finishReason=MAX_TOKENS" in msg
+    assert "Audio download unavailable" in msg

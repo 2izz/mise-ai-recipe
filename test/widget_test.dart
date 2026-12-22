@@ -169,6 +169,57 @@ Instructions:
       expect(result.recipe.ingredients.first.grams, 320);
       expect(result.recipe.steps.first.timestamp?.formattedRange, '0:04 – 0:19');
     });
+
+    test('extractNonThoughtJsonText skips thought parts and surfaces finishReason when empty', () {
+      final goodEnvelope = {
+        'candidates': [
+          {
+            'finishReason': 'STOP',
+            'content': {
+              'parts': [
+                {'thought': true, 'text': 'Internal reasoning text'},
+                {'text': '{"title": "Garlic Noodles"}'},
+              ],
+            },
+          },
+        ],
+      };
+
+      expect(
+        GeminiRecipeService.extractNonThoughtJsonText(
+          goodEnvelope,
+          jsonEncode(goodEnvelope),
+        ),
+        '{"title": "Garlic Noodles"}',
+      );
+
+      final emptyEnvelope = {
+        'candidates': [
+          {
+            'finishReason': 'MAX_TOKENS',
+            'content': {
+              'parts': [
+                {'thought': true, 'text': 'Only thought tokens returned'},
+              ],
+            },
+          },
+        ],
+      };
+
+      expect(
+        () => GeminiRecipeService.extractNonThoughtJsonText(
+          emptyEnvelope,
+          jsonEncode(emptyEnvelope),
+        ),
+        throwsA(
+          predicate<Object>(
+            (e) =>
+                e.toString().contains('empty recipe payload') &&
+                e.toString().contains('finishReason=MAX_TOKENS'),
+          ),
+        ),
+      );
+    });
   });
 
   group('Visual Makeover, Splash Screen & Desktop Frame', () {

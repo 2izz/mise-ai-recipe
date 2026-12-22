@@ -348,6 +348,90 @@ async def _upload_media_to_gemini_files(
     return str(file_obj["uri"]), str(file_obj.get("name", ""))
 
 
+def _strip_json_code_fences(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return cleaned
+
+
+def _format_empty_payload_diagnostic(
+    envelope: dict[str, Any],
+    raw_body: str,
+    video: ExtractedVideoData,
+    reason: str,
+) -> str:
+    candidates = envelope.get("candidates") or []
+    first = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+    finish_reason = first.get("finishReason") or "UNKNOWN"
+    prompt_feedback = envelope.get("promptFeedback") or {}
+    block_reason = prompt_feedback.get("blockReason")
+
+    details = [f"finishReason={finish_reason}"]
+    if block_reason:
+        details.append(f"blockReason={block_reason}")
+
+    ytdlp_bits = [
+        f"audio={'yes' if video.audio_bytes else 'no'}",
+        f"subtitles={'yes' if video.timestamped_subtitles else 'no'}",
+    ]
+    if video.warnings:
+        ytdlp_bits.append(f"warnings={'; '.join(video.warnings[:2])}")
+    details.append(f"yt-dlp({', '.join(ytdlp_bits)})")
+
+    snippet = raw_body.strip().replace("\n", " ")[:400]
+    if snippet:
+        details.append(f"body={snippet}")
+
+    return f"{reason} [{' | '.join(details)}]"
+
+
+def _extract_non_thought_json_text(
+    envelope: dict[str, Any],
+    raw_body: str,
+    video: ExtractedVideoData,
+) -> str:
+    """Extracts concatenated non-thought text parts from candidates[0].content.parts."""
+    candidates = envelope.get("candidates") or []
+    if not candidates or not isinstance(candidates[0], dict):
+        raise RuntimeError(
+            _format_empty_payload_diagnostic(
+                envelope,
+                raw_body,
+                video,
+                "Gemini API returned no recipe candidates.",
+            )
+        )
+
+    res_parts = (candidates[0].get("content") or {}).get("parts") or []
+    non_thought_chunks: list[str] = []
+    for part in res_parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            continue
+        text_val = part.get("text")
+        if isinstance(text_val, str) and text_val.strip():
+            non_thought_chunks.append(text_val)
+
+    raw_json_text = _strip_json_code_fences("".join(non_thought_chunks))
+    if not raw_json_text:
+        raise RuntimeError(
+            _format_empty_payload_diagnostic(
+                envelope,
+                raw_body,
+                video,
+                "Gemini API returned an empty recipe payload.",
+            )
+        )
+    return raw_json_text
+
+
 async def extract_recipe_with_gemini(
     video: ExtractedVideoData,
     api_key: str,
@@ -392,42 +476,65 @@ async def extract_recipe_with_gemini(
                     }
                 )
 
-        body = {
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
+        def build_body(include_thinking_config: bool) -> dict[str, Any]:
+            gen_config: dict[str, Any] = {
                 "temperature": 0.2,
+                "maxOutputTokens": 8192,
                 "responseMimeType": "application/json",
                 "responseSchema": build_gemini_response_schema(),
-            },
+            }
+            if include_thinking_config:
+                gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+            return {
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": gen_config,
+            }
+
+        req_headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": clean_key,
         }
 
         response = await client.post(
             GEMINI_GENERATE_URL,
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": clean_key,
-            },
-            json=body,
+            headers=req_headers,
+            json=build_body(include_thinking_config=True),
             timeout=90.0,
         )
 
+        # Graceful fallback if a model/endpoint rejects thinkingConfig
+        if response.status_code == 400 and (
+            "thinkingconfig" in response.text.lower()
+            or "thinkingbudget" in response.text.lower()
+        ):
+            response = await client.post(
+                GEMINI_GENERATE_URL,
+                headers=req_headers,
+                json=build_body(include_thinking_config=False),
+                timeout=90.0,
+            )
+
         if response.status_code != 200:
-            detail = response.text[:300]
+            detail = response.text[:400]
             raise RuntimeError(
                 f"Gemini API returned HTTP {response.status_code}: {detail}"
             )
 
         envelope = response.json()
-        candidates = envelope.get("candidates") or []
-        if not candidates:
-            raise RuntimeError("Gemini API returned no recipe candidates.")
+        raw_json_text = _extract_non_thought_json_text(envelope, response.text, video)
 
-        res_parts = (candidates[0].get("content") or {}).get("parts") or []
-        raw_json_text = "".join(str(p.get("text") or "") for p in res_parts).strip()
-        if not raw_json_text:
-            raise RuntimeError("Gemini API returned an empty recipe payload.")
+        try:
+            parsed = json.loads(raw_json_text)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                _format_empty_payload_diagnostic(
+                    envelope,
+                    response.text,
+                    video,
+                    f"Gemini API returned invalid JSON ({exc}).",
+                )
+            ) from exc
 
-        parsed = json.loads(raw_json_text)
         return normalize_to_flutter_recipe(parsed, video)
     finally:
         # Clean up uploaded Gemini file if Files API was used
