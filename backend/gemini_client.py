@@ -38,7 +38,7 @@ def build_gemini_response_schema() -> dict[str, Any]:
             "cookMinutes": {"type": "INTEGER"},
             "difficulty": {
                 "type": "STRING",
-                "enum": ["easy", "medium", "hard"],
+                "description": "Recipe difficulty level: easy, medium, or hard.",
             },
             "servings": {"type": "INTEGER"},
             "servingUnit": {"type": "STRING"},
@@ -409,7 +409,7 @@ def _extract_non_thought_json_text(
         )
 
     res_parts = (candidates[0].get("content") or {}).get("parts") or []
-    non_thought_chunks: list[str] = []
+    raw_json_text = ""
     for part in res_parts:
         if not isinstance(part, dict):
             continue
@@ -417,9 +417,10 @@ def _extract_non_thought_json_text(
             continue
         text_val = part.get("text")
         if isinstance(text_val, str) and text_val.strip():
-            non_thought_chunks.append(text_val)
+            raw_json_text = _strip_json_code_fences(text_val)
+            if raw_json_text:
+                break
 
-    raw_json_text = _strip_json_code_fences("".join(non_thought_chunks))
     if not raw_json_text:
         raise RuntimeError(
             _format_empty_payload_diagnostic(
@@ -476,43 +477,25 @@ async def extract_recipe_with_gemini(
                     }
                 )
 
-        def build_body(include_thinking_config: bool) -> dict[str, Any]:
-            gen_config: dict[str, Any] = {
+        body = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
                 "temperature": 0.2,
-                "maxOutputTokens": 8192,
+                "maxOutputTokens": 4096,
                 "responseMimeType": "application/json",
                 "responseSchema": build_gemini_response_schema(),
-            }
-            if include_thinking_config:
-                gen_config["thinkingConfig"] = {"thinkingBudget": 0}
-            return {
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": gen_config,
-            }
-
-        req_headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": clean_key,
+            },
         }
 
         response = await client.post(
             GEMINI_GENERATE_URL,
-            headers=req_headers,
-            json=build_body(include_thinking_config=True),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": clean_key,
+            },
+            json=body,
             timeout=90.0,
         )
-
-        # Graceful fallback if a model/endpoint rejects thinkingConfig
-        if response.status_code == 400 and (
-            "thinkingconfig" in response.text.lower()
-            or "thinkingbudget" in response.text.lower()
-        ):
-            response = await client.post(
-                GEMINI_GENERATE_URL,
-                headers=req_headers,
-                json=build_body(include_thinking_config=False),
-                timeout=90.0,
-            )
 
         if response.status_code != 200:
             detail = response.text[:400]

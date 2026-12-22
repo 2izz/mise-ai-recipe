@@ -219,7 +219,7 @@ def test_extract_video_endpoint_end_to_end() -> None:
 
 
 @pytest.mark.anyio
-async def test_gemini_client_skips_thought_parts_and_sets_tokens_and_thinking_config() -> None:
+async def test_gemini_client_skips_thought_parts_and_uses_valid_config() -> None:
     captured_body: dict[str, Any] = {}
     sample_recipe = {
         "title": "Matcha Pancake Stack",
@@ -276,9 +276,22 @@ async def test_gemini_client_skips_thought_parts_and_sets_tokens_and_thinking_co
         recipe = await extract_recipe_with_gemini(video, api_key="KEY", http_client=mock_http)
 
     gen_cfg = captured_body["generationConfig"]
-    assert gen_cfg["maxOutputTokens"] >= 4096
-    assert gen_cfg["thinkingConfig"] == {"thinkingBudget": 0}
+    assert gen_cfg["maxOutputTokens"] == 4096
+    assert "thinkingConfig" not in gen_cfg
     assert recipe["title"] == "Matcha Pancake Stack"
+
+    # Verify responseSchema strictly uses standard Gemini-supported keys only
+    allowed_keys = {"type", "properties", "required", "items", "description"}
+
+    def assert_valid_schema(node: dict[str, Any]) -> None:
+        assert set(node.keys()).issubset(allowed_keys), f"Unexpected schema keys: {set(node.keys()) - allowed_keys}"
+        if "properties" in node:
+            for child in node["properties"].values():
+                assert_valid_schema(child)
+        if "items" in node:
+            assert_valid_schema(node["items"])
+
+    assert_valid_schema(gen_cfg["responseSchema"])
 
 
 @pytest.mark.anyio

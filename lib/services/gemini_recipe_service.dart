@@ -452,17 +452,20 @@ class GeminiRecipeService {
         : const <String, dynamic>{};
     final parts = content['parts'] as List<dynamic>? ?? [];
 
-    final nonThoughtChunks = <String>[];
+    var jsonText = '';
     for (final rawPart in parts) {
       if (rawPart is! Map) continue;
       if (rawPart['thought'] == true) continue;
       final textVal = rawPart['text']?.toString();
       if (textVal != null && textVal.trim().isNotEmpty) {
-        nonThoughtChunks.add(textVal);
+        final cleaned = _stripJsonFences(textVal);
+        if (cleaned.isNotEmpty) {
+          jsonText = cleaned;
+          break;
+        }
       }
     }
 
-    final jsonText = _stripJsonFences(nonThoughtChunks.join());
     if (jsonText.isEmpty) {
       throw Exception(
         _formatGeminiDiagnostic(
@@ -488,54 +491,33 @@ class GeminiRecipeService {
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
     );
 
-    Map<String, dynamic> buildRequestBody({required bool includeThinking}) {
-      final genConfig = <String, dynamic>{
+    final body = {
+      'contents': [
+        {
+          'role': 'user',
+          'parts': [
+            {'text': prompt},
+          ],
+        },
+      ],
+      'generationConfig': {
         'temperature': 0.25,
-        'maxOutputTokens': 8192,
+        'maxOutputTokens': 4096,
         'responseMimeType': 'application/json',
         'responseSchema': _geminiRecipeJsonSchema(),
-      };
-      if (includeThinking) {
-        genConfig['thinkingConfig'] = {'thinkingBudget': 0};
-      }
-      return {
-        'contents': [
-          {
-            'role': 'user',
-            'parts': [
-              {'text': prompt},
-            ],
-          },
-        ],
-        'generationConfig': genConfig,
-      };
-    }
-
-    final headers = {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
+      },
     };
 
-    var response = await _client
+    final response = await _client
         .post(
           uri,
-          headers: headers,
-          body: jsonEncode(buildRequestBody(includeThinking: true)),
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: jsonEncode(body),
         )
         .timeout(const Duration(seconds: 45));
-
-    // Retry once without thinkingConfig if the model rejects that parameter
-    if (response.statusCode == 400 &&
-        (response.body.toLowerCase().contains('thinkingconfig') ||
-            response.body.toLowerCase().contains('thinkingbudget'))) {
-      response = await _client
-          .post(
-            uri,
-            headers: headers,
-            body: jsonEncode(buildRequestBody(includeThinking: false)),
-          )
-          .timeout(const Duration(seconds: 45));
-    }
 
     onMappingStage?.call();
 
@@ -621,7 +603,7 @@ Rules:
           'cookMinutes': {'type': 'INTEGER'},
           'difficulty': {
             'type': 'STRING',
-            'enum': ['easy', 'medium', 'hard'],
+            'description': 'Recipe difficulty level: easy, medium, or hard.',
           },
           'servings': {'type': 'INTEGER'},
           'servingUnit': {'type': 'STRING'},
