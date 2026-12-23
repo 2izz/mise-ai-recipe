@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -27,6 +29,7 @@ from gemini_client import (
     extract_recipe_from_text_with_gemini,
     extract_recipe_with_gemini,
 )
+from push_service import PushNotificationService
 
 
 @pytest.fixture(autouse=True)
@@ -598,3 +601,88 @@ async def test_auto_hero_thumbnail_extracts_finished_dish_frame_over_platform_ur
     assert recipe["coverImageUrl"].startswith("data:image/jpeg;base64,")
     assert recipe["imageUrl"] == recipe["coverImageUrl"]
     assert "blurry_0_00_intro" not in recipe["coverImageUrl"]
+
+
+def test_vapid_persistence_and_push_api_endpoints(tmp_path: Path) -> None:
+    # VAPID keypair auto-generates and persists across service restarts
+    svc1 = PushNotificationService(state_dir=tmp_path)
+    svc2 = PushNotificationService(state_dir=tmp_path)
+    assert len(svc1.public_key) >= 80
+    assert svc1.public_key == svc2.public_key
+
+    sample_sub = {
+        "endpoint": "https://web.push.apple.com/test-endpoint-123",
+        "keys": {
+            "p256dh": "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U",
+            "auth": "tBHItJI5svbpez7KI4CCXg",
+        },
+    }
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    def fake_send_sync(subscription: dict[str, Any], payload: dict[str, Any]) -> None:
+        sent_payloads.append({"subscription": subscription, "payload": payload})
+
+    with (
+        patch.object(backend_main, "push_service", svc1),
+        patch.object(svc1, "_send_push_sync", side_effect=fake_send_sync),
+        TestClient(backend_main.app) as client,
+    ):
+        key_res = client.get("/push/vapid-public-key")
+        assert key_res.status_code == 200
+        assert key_res.json()["publicKey"] == svc1.public_key
+
+        sub_res = client.post("/push/subscribe", json={"subscription": sample_sub})
+        assert sub_res.status_code == 200
+        assert sub_res.json()["status"] == "subscribed"
+
+        test_res = client.post("/push/test", json={"label": "Bake Cookies"})
+        assert test_res.status_code == 200
+        assert len(sent_payloads) == 1
+        assert sent_payloads[0]["payload"]["title"] == "Mise Timer Done!"
+        assert "Bake Cookies is ready!" in sent_payloads[0]["payload"]["body"]
+
+        # Schedule & cancel a future timer
+        future_ms = int(time.time() * 1000) + 60_000
+        sched_res = client.post(
+            "/timers/schedule",
+            json={
+                "timerId": "bake_1",
+                "label": "Bake Cookies",
+                "endTimestampMs": future_ms,
+                "subscription": sample_sub,
+            },
+        )
+        assert sched_res.status_code == 200
+        assert sched_res.json()["status"] == "scheduled"
+
+        cancel_res = client.delete("/timers/bake_1")
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["status"] == "canceled"
+
+
+@pytest.mark.anyio
+async def test_scheduled_timer_fires_background_web_push(tmp_path: Path) -> None:
+    svc = PushNotificationService(state_dir=tmp_path)
+    delivered: list[dict[str, Any]] = []
+
+    def fake_send_sync(subscription: dict[str, Any], payload: dict[str, Any]) -> None:
+        delivered.append(payload)
+
+    sample_sub = {
+        "endpoint": "https://web.push.apple.com/test-timer-fire",
+        "keys": {"p256dh": "abc123", "auth": "xyz789"},
+    }
+
+    with patch.object(svc, "_send_push_sync", side_effect=fake_send_sync):
+        svc.schedule_timer(
+            timer_id="quick_1",
+            label="Brown Butter",
+            end_timestamp_ms=int(time.time() * 1000) + 80,
+            subscription=sample_sub,
+        )
+        await asyncio.sleep(0.25)
+
+    assert len(delivered) == 1
+    assert delivered[0]["title"] == "Mise Timer Done!"
+    assert delivered[0]["body"] == "Brown Butter is ready!"

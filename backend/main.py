@@ -25,6 +25,7 @@ from extractor import (
     get_cached_video_path,
 )
 from gemini_client import extract_recipe_with_gemini
+from push_service import push_service
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mise_ai.backend")
@@ -73,6 +74,25 @@ class ExtractVideoMetadata(BaseModel):
 class ExtractVideoResponse(BaseModel):
     recipe: dict[str, Any]
     metadata: ExtractVideoMetadata
+
+
+class PushSubscribeRequest(BaseModel):
+    subscription: dict[str, Any] | None = None
+    endpoint: str | None = None
+    expirationTime: Any = None
+    keys: dict[str, Any] | None = None
+
+
+class ScheduleTimerRequest(BaseModel):
+    timerId: str = Field(..., min_length=1)
+    label: str = Field(default="Cooking Timer")
+    endTimestampMs: int = Field(..., gt=0)
+    subscription: dict[str, Any] | None = None
+
+
+class TestPushRequest(BaseModel):
+    subscription: dict[str, Any] | None = None
+    label: str = Field(default="Test Kitchen Timer")
 
 
 @app.get("/health")
@@ -314,3 +334,97 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             extractorNote=f"Extracted via yt-dlp ({source_summary}) & {model_used}!",
         ),
     )
+
+
+# --- Web Push & Background Timer Notification Endpoints ---
+
+
+@app.get("/push/vapid-public-key")
+async def get_vapid_public_key() -> dict[str, str]:
+    """Returns the persistent VAPID public key for browser PushManager.subscribe."""
+    return {"publicKey": push_service.public_key}
+
+
+@app.post("/push/subscribe")
+async def push_subscribe(payload: PushSubscribeRequest) -> dict[str, Any]:
+    """Saves a browser PushSubscription JSON object."""
+    sub_obj = payload.subscription
+    if sub_obj is None and payload.endpoint and payload.keys:
+        sub_obj = {
+            "endpoint": payload.endpoint,
+            "expirationTime": payload.expirationTime,
+            "keys": payload.keys,
+        }
+    if not sub_obj:
+        raise HTTPException(status_code=400, detail="Missing PushSubscription payload.")
+    try:
+        saved = push_service.save_subscription(sub_obj)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "status": "subscribed",
+        "endpoint": saved["endpoint"],
+        "subscriptionCount": push_service.subscription_count,
+    }
+
+
+@app.post("/timers/schedule")
+async def schedule_timer_push(payload: ScheduleTimerRequest) -> dict[str, Any]:
+    """Schedules a background asyncio task that sends a Web Push when the timer finishes."""
+    try:
+        delay_seconds = push_service.schedule_timer(
+            timer_id=payload.timerId,
+            label=payload.label,
+            end_timestamp_ms=payload.endTimestampMs,
+            subscription=payload.subscription,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "status": "scheduled",
+        "timerId": payload.timerId,
+        "delaySeconds": delay_seconds,
+    }
+
+
+@app.delete("/timers/{timer_id}")
+async def cancel_timer_push(timer_id: str) -> dict[str, Any]:
+    """Cancels a pending background timer Web Push notification."""
+    canceled = push_service.cancel_timer(timer_id)
+    return {
+        "status": "canceled" if canceled else "not_found",
+        "timerId": timer_id,
+    }
+
+
+@app.post("/push/test")
+async def send_test_push(payload: TestPushRequest | None = None) -> dict[str, Any]:
+    """Sends an immediate test Web Push notification to verify iOS / desktop delivery."""
+    req = payload or TestPushRequest()
+    sub = req.subscription
+    if sub is not None:
+        try:
+            sub = push_service.save_subscription(sub)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        sub = push_service.get_latest_subscription()
+
+    if sub is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No push subscription found. Tap 'Enable Background Timer Alerts' first.",
+        )
+
+    try:
+        await push_service.send_notification(
+            sub,
+            title="Mise Timer Done!",
+            body=f"{req.label} is ready! Background kitchen alerts are working.",
+            tag="mise-timer-test",
+            url="/",
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {"status": "sent"}

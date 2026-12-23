@@ -150,6 +150,70 @@ Instructions:
       expect(reloaded.timers.first.remainingSeconds, 0);
     });
 
+    test('TimerManager subscribes to Web Push and schedules/cancels remote timer alerts', () async {
+      final calls = <String>[];
+      final mockClient = MockClient((request) async {
+        calls.add('${request.method} ${request.url.path}');
+        if (request.url.path == '/push/vapid-public-key') {
+          return http.Response(jsonEncode({'publicKey': 'TEST_VAPID_PUB_KEY'}), 200);
+        }
+        if (request.url.path == '/push/subscribe') {
+          return http.Response(jsonEncode({'status': 'subscribed'}), 200);
+        }
+        if (request.url.path == '/timers/schedule') {
+          return http.Response(jsonEncode({'status': 'scheduled'}), 200);
+        }
+        if (request.url.path.startsWith('/timers/')) {
+          return http.Response(jsonEncode({'status': 'canceled'}), 200);
+        }
+        if (request.url.path == '/push/test') {
+          return http.Response(jsonEncode({'status': 'sent'}), 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final storage = LocalStorageService();
+      final manager = TimerManager(
+        storage: storage,
+        backendUrlProvider: () => 'https://mise-ai-recipe-backend.onrender.com',
+        httpClient: mockClient,
+      );
+      addTearDown(manager.dispose);
+      await manager.initialize();
+
+      final enableRes = await manager.enableBackgroundAlerts(
+        mockSubscription: {
+          'endpoint': 'https://web.push.apple.com/sub-1',
+          'keys': {'p256dh': 'k1', 'auth': 'a1'},
+        },
+      );
+      expect(enableRes.ok, isTrue);
+      expect(manager.isPushEnabled, isTrue);
+
+      final testRes = await manager.sendTestPushNotification();
+      expect(testRes.ok, isTrue);
+
+      // Start, +1m, pause (DELETE), resume (POST), dismiss (DELETE)
+      manager.startTimer(
+        id: 'bake_push_1',
+        label: 'Bake Cookies',
+        recipeTitle: 'Cookies',
+        stepNumber: 4,
+        durationSeconds: 600,
+      );
+      manager.addSeconds('bake_push_1', 60);
+      manager.togglePause('bake_push_1');
+      manager.togglePause('bake_push_1');
+      manager.dismissTimer('bake_push_1');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(calls, contains('GET /push/vapid-public-key'));
+      expect(calls, contains('POST /push/subscribe'));
+      expect(calls, contains('POST /push/test'));
+      expect(calls.where((c) => c == 'POST /timers/schedule').length, 3);
+      expect(calls.where((c) => c == 'DELETE /timers/bake_push_1').length, 2);
+    });
+
     test('calls FastAPI POST /extract-video backend and parses returned Recipe JSON', () async {
       Uri? capturedUri;
       Map<String, dynamic>? capturedPayload;
@@ -418,6 +482,8 @@ Instructions:
         await tester.tap(find.text('Settings'));
         await tester.pumpAndSettle();
         expect(find.text('Replay Startup Splash ✨'), findsOneWidget);
+        expect(find.text('Enable Background Timer Alerts'), findsOneWidget);
+        expect(find.text('Test Notification'), findsOneWidget);
 
         await tester.tap(find.text('Replay Startup Splash ✨'));
         await tester.pump(const Duration(milliseconds: 350));

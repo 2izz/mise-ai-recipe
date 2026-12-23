@@ -22,6 +22,8 @@ class _FloatingTimerBarState extends State<FloatingTimerBar>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulseController;
   bool _expanded = false;
+  bool _dismissedPushPrompt = false;
+  bool _enablingPush = false;
 
   @override
   void initState() {
@@ -66,6 +68,23 @@ class _FloatingTimerBarState extends State<FloatingTimerBar>
     }
   }
 
+  Future<void> _handleEnablePushPrompt() async {
+    if (_enablingPush) return;
+    setState(() => _enablingPush = true);
+    final res = await widget.timerManager.enableBackgroundAlerts();
+    if (!mounted) return;
+    setState(() {
+      _enablingPush = false;
+      if (res.ok) _dismissedPushPrompt = true;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(res.message),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -77,6 +96,9 @@ class _FloatingTimerBarState extends State<FloatingTimerBar>
         final theme = Theme.of(context);
         final isDark = theme.brightness == Brightness.dark;
         final isPipActive = widget.timerManager.isPipActive;
+        final showPushPrompt = !widget.timerManager.isPushEnabled &&
+            !_dismissedPushPrompt &&
+            timers.any((t) => t.isRunning && !t.isFinished);
 
         return AnimatedSize(
           duration: const Duration(milliseconds: 240),
@@ -101,9 +123,12 @@ class _FloatingTimerBarState extends State<FloatingTimerBar>
                 width: widget.timerManager.hasFinishedTimers ? 2 : 1.2,
               ),
             ),
-            child: timers.length == 1
-                // Deduplicated single-timer compact row (never stacked twice)
-                ? _SingleTimerRow(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (timers.length == 1)
+                  // Deduplicated single-timer compact row (never stacked twice)
+                  _SingleTimerRow(
                     timer: timers.first,
                     pulse: _pulseController,
                     isPipActive: isPipActive,
@@ -115,100 +140,154 @@ class _FloatingTimerBarState extends State<FloatingTimerBar>
                         widget.timerManager.dismissTimer(timers.first.id),
                     onTogglePip: _handleFloatPip,
                   )
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
+                else if (!_expanded)
+                  Row(
                     children: [
-                      if (!_expanded)
-                        Row(
-                          children: [
-                            Expanded(
-                              child: SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                child: Row(
-                                  children: [
-                                    for (final timer in timers)
-                                      Padding(
-                                        padding:
-                                            const EdgeInsets.only(right: 8),
-                                        child: _TimerRingPill(
-                                          timer: timer,
-                                          pulse: _pulseController,
-                                          onTap: () => widget.timerManager
-                                              .togglePause(timer.id),
-                                        ),
-                                      ),
-                                  ],
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (final timer in timers)
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 8),
+                                  child: _TimerRingPill(
+                                    timer: timer,
+                                    pulse: _pulseController,
+                                    onTap: () => widget.timerManager
+                                        .togglePause(timer.id),
+                                  ),
                                 ),
-                              ),
-                            ),
-                            _PipPillButton(
-                              active: isPipActive,
-                              compact: true,
-                              onTap: _handleFloatPip,
-                            ),
-                            const SizedBox(width: 4),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Expand timer controls',
-                              onPressed: () =>
-                                  setState(() => _expanded = true),
-                              icon: const Icon(
-                                Icons.tune_rounded,
-                                color: Colors.white70,
-                                size: 19,
-                              ),
-                            ),
-                          ],
-                        )
-                      else ...[
-                        Row(
-                          children: [
-                            Text(
-                              '${timers.length} Active Timers',
-                              style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            const Spacer(),
-                            _PipPillButton(
-                              active: isPipActive,
-                              compact: false,
-                              onTap: _handleFloatPip,
-                            ),
-                            const SizedBox(width: 4),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Collapse timers',
-                              onPressed: () =>
-                                  setState(() => _expanded = false),
-                              icon: const Icon(
-                                Icons.keyboard_arrow_down_rounded,
-                                color: Colors.white70,
-                                size: 20,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const Divider(color: Colors.white12, height: 10),
-                        for (final timer in timers)
-                          Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            child: _ExpandedTimerTile(
-                              timer: timer,
-                              pulse: _pulseController,
-                              onAddMinute: () =>
-                                  widget.timerManager.addSeconds(timer.id, 60),
-                              onTogglePause: () =>
-                                  widget.timerManager.togglePause(timer.id),
-                              onDismiss: () =>
-                                  widget.timerManager.dismissTimer(timer.id),
-                            ),
+                            ],
                           ),
-                      ],
+                        ),
+                      ),
+                      _PipPillButton(
+                        active: isPipActive,
+                        compact: true,
+                        onTap: _handleFloatPip,
+                      ),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Expand timer controls',
+                        onPressed: () => setState(() => _expanded = true),
+                        icon: const Icon(
+                          Icons.tune_rounded,
+                          color: Colors.white70,
+                          size: 19,
+                        ),
+                      ),
+                    ],
+                  )
+                else ...[
+                  Row(
+                    children: [
+                      Text(
+                        '${timers.length} Active Timers',
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const Spacer(),
+                      _PipPillButton(
+                        active: isPipActive,
+                        compact: false,
+                        onTap: _handleFloatPip,
+                      ),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Collapse timers',
+                        onPressed: () => setState(() => _expanded = false),
+                        icon: const Icon(
+                          Icons.keyboard_arrow_down_rounded,
+                          color: Colors.white70,
+                          size: 20,
+                        ),
+                      ),
                     ],
                   ),
+                  const Divider(color: Colors.white12, height: 10),
+                  for (final timer in timers)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: _ExpandedTimerTile(
+                        timer: timer,
+                        pulse: _pulseController,
+                        onAddMinute: () =>
+                            widget.timerManager.addSeconds(timer.id, 60),
+                        onTogglePause: () =>
+                            widget.timerManager.togglePause(timer.id),
+                        onDismiss: () =>
+                            widget.timerManager.dismissTimer(timer.id),
+                      ),
+                    ),
+                ],
+                if (showPushPrompt) ...[
+                  const Divider(color: Colors.white12, height: 12),
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.notifications_active_outlined,
+                        size: 15,
+                        color: Color(0xFFFFD93D),
+                      ),
+                      const SizedBox(width: 6),
+                      const Expanded(
+                        child: Text(
+                          'Get alerted when switching apps?',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      InkWell(
+                        onTap: _enablingPush ? null : _handleEnablePushPrompt,
+                        borderRadius: BorderRadius.circular(999),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFFD93D),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            _enablingPush ? 'Enabling…' : 'Enable Alerts',
+                            style: const TextStyle(
+                              color: Color(0xFF33261F),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      GestureDetector(
+                        onTap: () =>
+                            setState(() => _dismissedPushPrompt = true),
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 14,
+                            color: Colors.white38,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
           ),
         );
       },

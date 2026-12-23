@@ -13,6 +13,7 @@ class LocalStorageService {
   static const _groceryKey = 'mise_ai_grocery_v1';
   static const _checkedMapKey = 'mise_ai_checked_ingredients_v1';
   static const _activeTimersKey = 'mise_ai_active_timers_v1';
+  static const _pushSubscriptionKey = 'mise_ai_push_subscription_v1';
   static const _themeModeKey = 'mise_ai_theme_mode_v1';
   static const _geminiKey = 'mise_ai_gemini_api_key_v1';
   static const _backendUrlKey = 'mise_ai_backend_url_v1';
@@ -158,5 +159,27 @@ class LocalStorageService {
   Future<void> saveDefaultGrams(bool value) async {
     final prefs = await _prefs;
     await prefs.setBool(_defaultGramsKey, value);
+  }
+
+  Future<Map<String, dynamic>?> loadPushSubscription() async {
+    final prefs = await _prefs;
+    final raw = prefs.getString(_pushSubscriptionKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> savePushSubscription(Map<String, dynamic>? subscription) async {
+    final prefs = await _prefs;
+    if (subscription == null || subscription.isEmpty) {
+      await prefs.remove(_pushSubscriptionKey);
+    } else {
+      await prefs.setString(_pushSubscriptionKey, jsonEncode(subscription));
+    }
   }
 }

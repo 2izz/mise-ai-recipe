@@ -28,6 +28,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _checkingBackend = false;
   bool? _backendOnline;
   String? _backendStatusText;
+  bool _pushBusy = false;
+  bool? _pushStatusOk;
+  String? _pushStatusText;
 
   @override
   void didChangeDependencies() {
@@ -75,6 +78,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _checkingBackend = false;
       _backendOnline = result.ok;
       _backendStatusText = result.message;
+    });
+  }
+
+  Future<void> _enableBackgroundAlerts() async {
+    final app = AppStateScope.read(context);
+    setState(() {
+      _pushBusy = true;
+      _pushStatusText = null;
+    });
+    final res = await app.timerManager.enableBackgroundAlerts(
+      backendUrlOverride: app.backendUrl,
+    );
+    if (!mounted) return;
+    setState(() {
+      _pushBusy = false;
+      _pushStatusOk = res.ok;
+      _pushStatusText = res.message;
+    });
+  }
+
+  Future<void> _sendTestPush() async {
+    final app = AppStateScope.read(context);
+    setState(() {
+      _pushBusy = true;
+      _pushStatusText = null;
+    });
+    final res = await app.timerManager.sendTestPushNotification(
+      backendUrlOverride: app.backendUrl,
+    );
+    if (!mounted) return;
+    setState(() {
+      _pushBusy = false;
+      _pushStatusOk = res.ok;
+      _pushStatusText = res.message;
     });
   }
 
@@ -218,6 +255,110 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ],
           ),
+        ),
+        const SizedBox(height: 16),
+
+        // Background Timer Push Alerts (iOS Home Screen PWA & Desktop)
+        ListenableBuilder(
+          listenable: app.timerManager,
+          builder: (context, _) {
+            final enabled = app.timerManager.isPushEnabled;
+            return Container(
+              padding: const EdgeInsets.all(16),
+              decoration: AppTheme.bentoDecoration(context, radius: 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.notifications_active_rounded,
+                        color: theme.colorScheme.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Background Timer Alerts 🔔',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: (enabled ? AppTheme.matcha : AppTheme.butter)
+                              .withValues(alpha: 0.32),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          enabled ? 'Enabled' : 'Off',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            color: enabled
+                                ? AppTheme.matchaDeep
+                                : AppTheme.butterInk,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Get real Web Push notifications & vibration when cooking timers finish—even while browsing TikTok or with your phone locked. On iPhone, add Mise AI to your Home Screen first.',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                  if (_pushStatusText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _pushStatusText!,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: _pushStatusOk == true
+                            ? AppTheme.matchaDeep
+                            : theme.colorScheme.primary,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _pushBusy ? null : _enableBackgroundAlerts,
+                      icon: _pushBusy
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.notifications_rounded, size: 18),
+                      label: Text(
+                        enabled
+                            ? 'Reconnect Background Timer Alerts'
+                            : 'Enable Background Timer Alerts',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _pushBusy ? null : _sendTestPush,
+                      icon: const Icon(Icons.send_rounded, size: 17),
+                      label: const Text('Test Notification'),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
         ),
         const SizedBox(height: 16),
 

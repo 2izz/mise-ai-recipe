@@ -43,7 +43,9 @@ class AppState extends ChangeNotifier {
   })  : storage = storage ?? LocalStorageService(),
         geminiService = geminiService ?? GeminiRecipeService(),
         timerManager = timerManager ?? TimerManager(storage: storage),
-        shareIntentService = shareIntentService ?? ShareIntentService();
+        shareIntentService = shareIntentService ?? ShareIntentService() {
+    this.timerManager.setBackendUrlProvider(() => _backendUrl);
+  }
 
   bool get isInitialized => _isInitialized;
   List<Recipe> get recipes => List.unmodifiable(_recipes);

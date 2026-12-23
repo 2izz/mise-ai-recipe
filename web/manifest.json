@@ -1,11 +1,12 @@
 {
-    "name": "mise_ai_recipe",
-    "short_name": "mise_ai_recipe",
+    "name": "Mise AI — Cozy Recipe Companion",
+    "short_name": "Mise AI",
     "start_url": ".",
+    "scope": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#FFF9F2",
+    "theme_color": "#FF6B6B",
+    "description": "Smart AI recipe & step-by-step cooking companion with background timer alerts.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

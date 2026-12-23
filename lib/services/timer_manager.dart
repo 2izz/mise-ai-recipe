@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 import '../models/active_timer.dart';
 import 'local_storage_service.dart';
@@ -11,18 +13,32 @@ import 'web_timer_bridge.dart';
 /// - Recalculates remaining seconds from wall clock on every tick,
 ///   `AppLifecycleState.resumed`, and browser `visibilitychange`.
 /// - Drives the optional Floating PiP Mini-Timer canvas stream & Web Audio chime.
+/// - Schedules/cancels real Web Push alerts via the Render backend (`POST /timers/schedule`
+///   and `DELETE /timers/{timerId}`) so iOS Home Screen PWAs ring even in background.
 class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
   final LocalStorageService _storage;
   final WebTimerBridge _webBridge = WebTimerBridge();
+  final http.Client? _injectedHttpClient;
 
+  String Function()? _backendUrlProvider;
+  Map<String, dynamic>? _pushSubscription;
   final List<ActiveTimer> _timers = [];
   Timer? _ticker;
   void Function()? _removeVisibilityListener;
   bool _isMuted = false;
   bool _observerAttached = false;
 
-  TimerManager({LocalStorageService? storage})
-      : _storage = storage ?? LocalStorageService();
+  TimerManager({
+    LocalStorageService? storage,
+    String Function()? backendUrlProvider,
+    http.Client? httpClient,
+  })  : _storage = storage ?? LocalStorageService(),
+        _backendUrlProvider = backendUrlProvider,
+        _injectedHttpClient = httpClient;
+
+  void setBackendUrlProvider(String Function() provider) {
+    _backendUrlProvider = provider;
+  }
 
   List<ActiveTimer> get timers => List.unmodifiable(_timers);
   bool get hasTimers => _timers.isNotEmpty;
@@ -30,6 +46,16 @@ class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
   bool get isMuted => _isMuted;
   bool get isPipSupported => _webBridge.isPipSupported;
   bool get isPipActive => _webBridge.isPipActive;
+  bool get isPushSupported => _webBridge.isPushSupported;
+  String get notificationPermission => _webBridge.notificationPermission;
+  Map<String, dynamic>? get pushSubscription => _pushSubscription;
+
+  bool get isPushEnabled {
+    if (_pushSubscription == null) return false;
+    final perm = _webBridge.notificationPermission;
+    // Allow tests/VM mocks where subscription is saved explicitly
+    return perm == 'granted' || perm == 'unsupported';
+  }
 
   /// Primary timer shown in Floating PiP mini-window (earliest finishing running timer,
   /// or first finished/paused timer).
@@ -41,6 +67,14 @@ class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
     return _timers.first;
   }
 
+  String _resolveBackendBase([String? override]) {
+    final raw = (override ??
+            _backendUrlProvider?.call() ??
+            LocalStorageService.defaultBackendUrl)
+        .trim();
+    return raw.replaceAll(RegExp(r'/+$'), '');
+  }
+
   Future<void> initialize() async {
     if (!_observerAttached) {
       WidgetsBinding.instance.addObserver(this);
@@ -49,6 +83,15 @@ class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
     _removeVisibilityListener ??= _webBridge.registerVisibilityListener(
       recalculateFromClock,
     );
+
+    // Register push service worker & restore saved subscription
+    unawaited(_webBridge.registerPushServiceWorker());
+    _pushSubscription = await _storage.loadPushSubscription();
+    final browserSub = await _webBridge.getExistingPushSubscriptionJson();
+    if (browserSub != null) {
+      _pushSubscription = browserSub;
+      unawaited(_storage.savePushSubscription(browserSub));
+    }
 
     final saved = await _storage.loadActiveTimers();
     if (saved.isNotEmpty) {
@@ -87,6 +130,179 @@ class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
     return active;
   }
 
+  /// Requests Notification permission, subscribes via `push-sw.js` + VAPID public key,
+  /// saves the subscription on the backend (`POST /push/subscribe`), and schedules
+  /// any currently running timers.
+  Future<({bool ok, String message})> enableBackgroundAlerts({
+    String? backendUrlOverride,
+    Map<String, dynamic>? mockSubscription,
+  }) async {
+    final backendBase = _resolveBackendBase(backendUrlOverride);
+    final client = _injectedHttpClient ?? http.Client();
+    try {
+      // 1. Fetch persistent VAPID public key from Render backend
+      final keyRes = await client
+          .get(Uri.parse('$backendBase/push/vapid-public-key'))
+          .timeout(const Duration(seconds: 20));
+      if (keyRes.statusCode != 200) {
+        return (
+          ok: false,
+          message:
+              'Backend push key unavailable (HTTP ${keyRes.statusCode}). Check Backend URL in Settings.',
+        );
+      }
+      final keyJson = jsonDecode(keyRes.body) as Map<String, dynamic>;
+      final publicKey = (keyJson['publicKey'] ?? '').toString().trim();
+      if (publicKey.isEmpty) {
+        return (ok: false, message: 'Backend returned an empty VAPID public key.');
+      }
+
+      // 2. Request permission & subscribe via Service Worker PushManager
+      Map<String, dynamic>? sub = mockSubscription;
+      if (sub == null) {
+        final subRes = await _webBridge.subscribeToWebPush(publicKey);
+        if (subRes.subscription == null) {
+          return (
+            ok: false,
+            message: subRes.error ?? 'Could not enable push notifications.',
+          );
+        }
+        sub = subRes.subscription;
+      }
+
+      // 3. Register PushSubscription with backend
+      final regRes = await client
+          .post(
+            Uri.parse('$backendBase/push/subscribe'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({'subscription': sub}),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (regRes.statusCode != 200) {
+        return (
+          ok: false,
+          message: 'Backend rejected push subscription (HTTP ${regRes.statusCode}).',
+        );
+      }
+
+      _pushSubscription = sub;
+      await _storage.savePushSubscription(sub);
+      notifyListeners();
+
+      // Immediately schedule any already-running timers on the server
+      for (final t in _timers) {
+        if (t.isRunning && !t.isFinished && t.endTimestampMs != null) {
+          unawaited(_scheduleRemotePush(t, backendUrlOverride: backendBase));
+        }
+      }
+
+      return (
+        ok: true,
+        message: 'Background Timer Alerts enabled! Timers will notify you even when switching apps. 🔔',
+      );
+    } catch (e) {
+      return (ok: false, message: 'Could not enable background alerts: $e');
+    } finally {
+      if (_injectedHttpClient == null) {
+        client.close();
+      }
+    }
+  }
+
+  /// Sends an immediate test Web Push notification via `POST /push/test`.
+  Future<({bool ok, String message})> sendTestPushNotification({
+    String? backendUrlOverride,
+  }) async {
+    if (_pushSubscription == null) {
+      return (
+        ok: false,
+        message: 'Tap "Enable Background Timer Alerts" first to register this device.',
+      );
+    }
+    final backendBase = _resolveBackendBase(backendUrlOverride);
+    final client = _injectedHttpClient ?? http.Client();
+    try {
+      final res = await client
+          .post(
+            Uri.parse('$backendBase/push/test'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'subscription': _pushSubscription,
+              'label': 'Test Kitchen Timer',
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode == 200) {
+        return (
+          ok: true,
+          message: 'Test push sent! Watch for the Mise Timer banner. 🔔',
+        );
+      }
+      return (
+        ok: false,
+        message: 'Test notification failed (HTTP ${res.statusCode}): ${res.body}',
+      );
+    } catch (e) {
+      return (ok: false, message: 'Test notification request failed: $e');
+    } finally {
+      if (_injectedHttpClient == null) {
+        client.close();
+      }
+    }
+  }
+
+  Future<void> _scheduleRemotePush(
+    ActiveTimer timer, {
+    String? backendUrlOverride,
+  }) async {
+    if (_pushSubscription == null || timer.endTimestampMs == null) return;
+    final backendBase = _resolveBackendBase(backendUrlOverride);
+    if (backendBase.isEmpty) return;
+
+    final client = _injectedHttpClient ?? http.Client();
+    try {
+      await client
+          .post(
+            Uri.parse('$backendBase/timers/schedule'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'timerId': timer.id,
+              'label': timer.label,
+              'endTimestampMs': timer.endTimestampMs,
+              'subscription': _pushSubscription,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+    } catch (_) {
+      // Non-fatal: local clock timer still runs cleanly if offline
+    } finally {
+      if (_injectedHttpClient == null) {
+        client.close();
+      }
+    }
+  }
+
+  Future<void> _cancelRemotePush(String timerId) async {
+    if (_pushSubscription == null) return;
+    final backendBase = _resolveBackendBase();
+    if (backendBase.isEmpty) return;
+
+    final client = _injectedHttpClient ?? http.Client();
+    try {
+      await client
+          .delete(
+            Uri.parse('$backendBase/timers/${Uri.encodeComponent(timerId)}'),
+          )
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {
+      // Non-fatal
+    } finally {
+      if (_injectedHttpClient == null) {
+        client.close();
+      }
+    }
+  }
+
   void startTimer({
     required String id,
     required String label,
@@ -98,36 +314,38 @@ class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final existingIdx = _timers.indexWhere((t) => t.id == id);
 
+    late ActiveTimer updatedTimer;
     if (existingIdx != -1) {
       final existing = _timers[existingIdx];
       final nextRem =
           existing.isFinished ? durationSeconds : existing.remainingSeconds;
-      _timers[existingIdx] = existing.copyWith(
+      updatedTimer = existing.copyWith(
         remainingSeconds: nextRem,
         endTimestampMs: nowMs + nextRem * 1000,
         isRunning: true,
         isFinished: false,
       );
+      _timers[existingIdx] = updatedTimer;
     } else {
-      _timers.add(
-        ActiveTimer(
-          id: id,
-          label: label,
-          recipeTitle: recipeTitle,
-          stepNumber: stepNumber,
-          totalSeconds: durationSeconds,
-          remainingSeconds: durationSeconds,
-          endTimestampMs: nowMs + durationSeconds * 1000,
-          isRunning: true,
-          isFinished: false,
-        ),
+      updatedTimer = ActiveTimer(
+        id: id,
+        label: label,
+        recipeTitle: recipeTitle,
+        stepNumber: stepNumber,
+        totalSeconds: durationSeconds,
+        remainingSeconds: durationSeconds,
+        endTimestampMs: nowMs + durationSeconds * 1000,
+        isRunning: true,
+        isFinished: false,
       );
+      _timers.add(updatedTimer);
     }
 
     HapticFeedback.mediumImpact();
     _ensureTicker();
     _webBridge.updatePipTimer(primaryTimer);
     _persistTimers();
+    unawaited(_scheduleRemotePush(updatedTimer));
     notifyListeners();
   }
 
@@ -148,13 +366,16 @@ class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
         isRunning: false,
         clearEndTimestamp: true,
       );
+      unawaited(_cancelRemotePush(id));
     } else {
       _webBridge.unlockAudio();
-      _timers[idx] = current.copyWith(
+      final resumed = current.copyWith(
         isRunning: true,
         endTimestampMs: nowMs + current.remainingSeconds * 1000,
       );
+      _timers[idx] = resumed;
       _ensureTicker();
+      unawaited(_scheduleRemotePush(resumed));
     }
 
     HapticFeedback.selectionClick();
@@ -175,17 +396,19 @@ class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
     final nextTotal =
         nextRemaining > current.totalSeconds ? nextRemaining : current.totalSeconds;
 
-    _timers[idx] = current.copyWith(
+    final updated = current.copyWith(
       remainingSeconds: nextRemaining,
       totalSeconds: nextTotal,
       endTimestampMs: nowMs + nextRemaining * 1000,
       isFinished: false,
       isRunning: true,
     );
+    _timers[idx] = updated;
     HapticFeedback.lightImpact();
     _ensureTicker();
     _webBridge.updatePipTimer(primaryTimer);
     _persistTimers();
+    unawaited(_scheduleRemotePush(updated));
     notifyListeners();
   }
 
@@ -194,20 +417,23 @@ class TimerManager extends ChangeNotifier with WidgetsBindingObserver {
     if (idx == -1) return;
     final current = _timers[idx];
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    _timers[idx] = current.copyWith(
+    final updated = current.copyWith(
       remainingSeconds: current.totalSeconds,
       endTimestampMs: nowMs + current.totalSeconds * 1000,
       isRunning: true,
       isFinished: false,
     );
+    _timers[idx] = updated;
     _ensureTicker();
     _webBridge.updatePipTimer(primaryTimer);
     _persistTimers();
+    unawaited(_scheduleRemotePush(updated));
     notifyListeners();
   }
 
   void dismissTimer(String id) {
     _timers.removeWhere((t) => t.id == id);
+    unawaited(_cancelRemotePush(id));
     if (_timers.isEmpty) {
       _ticker?.cancel();
       _ticker = null;
