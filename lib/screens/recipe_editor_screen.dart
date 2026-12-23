@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import '../models/recipe.dart';
 import '../services/gemini_recipe_service.dart';
 import '../state/app_state.dart';
+import '../widgets/recipe_cover_art.dart';
+import '../widgets/thumbnail_picker_modal.dart';
 
 /// Post-import & post-save recipe editor allowing edits to metadata, categories,
 /// personal cooking notes, ingredients (with gram equivalents), and steps.
@@ -28,6 +30,7 @@ class _RecipeEditorScreenState extends State<RecipeEditorScreen> {
   late RecipeDifficulty _difficulty;
   late List<RecipeIngredient> _ingredients;
   late List<RecipeStep> _steps;
+  String? _coverImageUrl;
 
   @override
   void initState() {
@@ -43,6 +46,7 @@ class _RecipeEditorScreenState extends State<RecipeEditorScreen> {
     _difficulty = r.difficulty;
     _ingredients = List<RecipeIngredient>.from(r.ingredients);
     _steps = List<RecipeStep>.from(r.steps);
+    _coverImageUrl = r.coverImageUrl;
   }
 
   @override
@@ -74,6 +78,7 @@ class _RecipeEditorScreenState extends State<RecipeEditorScreen> {
           ? widget.recipe.title
           : _titleCtrl.text.trim(),
       subtitle: _subtitleCtrl.text.trim(),
+      coverImageUrl: _coverImageUrl,
       prepMinutes: int.tryParse(_prepCtrl.text) ?? widget.recipe.prepMinutes,
       cookMinutes: int.tryParse(_cookCtrl.text) ?? widget.recipe.cookMinutes,
       servings: (int.tryParse(_servingsCtrl.text) ?? widget.recipe.servings)
@@ -311,6 +316,44 @@ class _RecipeEditorScreenState extends State<RecipeEditorScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 60),
         children: [
+          // Cover Thumbnail Preview + Change Cover Action
+          ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: SizedBox(
+              height: 156,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  RecipeCoverArt(
+                    recipe: widget.recipe,
+                    imageUrlOverride: _coverImageUrl,
+                    emojiSize: 48,
+                  ),
+                  Positioned(
+                    right: 12,
+                    bottom: 12,
+                    child: FilledButton.icon(
+                      onPressed: () async {
+                        final newUrl = await showThumbnailPickerModal(
+                          context,
+                          recipe: widget.recipe.copyWith(
+                            coverImageUrl: _coverImageUrl,
+                          ),
+                          persistImmediately: true,
+                        );
+                        if (newUrl != null && mounted) {
+                          setState(() => _coverImageUrl = newUrl);
+                        }
+                      },
+                      icon: const Icon(Icons.photo_camera_rounded, size: 18),
+                      label: const Text('Change Cover'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
           TextField(
             controller: _titleCtrl,
             decoration: const InputDecoration(labelText: 'Recipe Title'),

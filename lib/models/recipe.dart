@@ -451,6 +451,7 @@ class Recipe {
   final String title;
   final String subtitle;
   final String? coverImageUrl;
+  final double? heroThumbnailSeconds;
   final List<int> accentGradientColors;
   final String coverEmoji;
   final RecipeSourceType sourceType;
@@ -475,6 +476,7 @@ class Recipe {
     required this.title,
     required this.subtitle,
     this.coverImageUrl,
+    this.heroThumbnailSeconds,
     this.accentGradientColors = const [0xFFE85D2F, 0xFF8C2D19],
     this.coverEmoji = '🍳',
     this.sourceType = RecipeSourceType.textPaste,
@@ -504,6 +506,7 @@ class Recipe {
     String? title,
     String? subtitle,
     String? coverImageUrl,
+    double? heroThumbnailSeconds,
     List<int>? accentGradientColors,
     String? coverEmoji,
     RecipeSourceType? sourceType,
@@ -528,6 +531,7 @@ class Recipe {
       title: title ?? this.title,
       subtitle: subtitle ?? this.subtitle,
       coverImageUrl: coverImageUrl ?? this.coverImageUrl,
+      heroThumbnailSeconds: heroThumbnailSeconds ?? this.heroThumbnailSeconds,
       accentGradientColors: accentGradientColors ?? this.accentGradientColors,
       coverEmoji: coverEmoji ?? this.coverEmoji,
       sourceType: sourceType ?? this.sourceType,
@@ -554,6 +558,7 @@ class Recipe {
         'title': title,
         'subtitle': subtitle,
         'coverImageUrl': coverImageUrl,
+        'heroThumbnailSeconds': heroThumbnailSeconds,
         'accentGradientColors': accentGradientColors,
         'coverEmoji': coverEmoji,
         'sourceType': sourceType.name,
@@ -579,7 +584,10 @@ class Recipe {
       id: (json['id'] ?? '').toString(),
       title: (json['title'] ?? '').toString(),
       subtitle: (json['subtitle'] ?? '').toString(),
-      coverImageUrl: json['coverImageUrl']?.toString(),
+      coverImageUrl: (json['coverImageUrl'] ?? json['imageUrl'])?.toString(),
+      heroThumbnailSeconds: (json['heroThumbnailSeconds'] is num)
+          ? (json['heroThumbnailSeconds'] as num).toDouble()
+          : double.tryParse('${json['heroThumbnailSeconds'] ?? ''}'),
       accentGradientColors: (json['accentGradientColors'] as List<dynamic>?)
               ?.map((e) => (e as num).toInt())
               .toList() ??

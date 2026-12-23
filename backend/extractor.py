@@ -11,9 +11,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import re
+import shutil
+import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -428,3 +431,84 @@ def extract_video_data(url: str, download_video: bool = True) -> ExtractedVideoD
         )
 
     return result
+
+
+def resolve_ffmpeg_exe() -> str | None:
+    """Returns a usable ffmpeg executable (system PATH or bundled imageio-ffmpeg)."""
+    sys_ffmpeg = shutil.which("ffmpeg")
+    if sys_ffmpeg:
+        return sys_ffmpeg
+    try:
+        import imageio_ffmpeg  # type: ignore[import-untyped]
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).exists():
+            return str(exe)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("imageio-ffmpeg lookup failed: %s", exc)
+    return None
+
+
+def encode_jpeg_data_url(jpeg_bytes: bytes) -> str:
+    """Encodes raw JPEG bytes as an inline base64 data URL."""
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def extract_video_frame_jpeg(
+    video_path: Path,
+    timestamp_seconds: float,
+    max_width: int = 840,
+) -> bytes:
+    """Extracts a crisp single JPEG frame from a cached MP4 at `timestamp_seconds`."""
+    if not video_path.exists() or video_path.stat().st_size == 0:
+        raise FileNotFoundError(f"Cached video not found: {video_path}")
+
+    ffmpeg_exe = resolve_ffmpeg_exe()
+    if not ffmpeg_exe:
+        raise RuntimeError(
+            "ffmpeg is not installed on the backend (install imageio-ffmpeg or system ffmpeg)."
+        )
+
+    target = max(0.0, float(timestamp_seconds))
+    candidates = [target]
+    if target > 1.5:
+        candidates.append(max(0.0, target - 1.5))
+    if target > 0.0:
+        candidates.append(0.0)
+
+    last_err = ""
+    for ts in candidates:
+        cmd = [
+            ffmpeg_exe,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{ts:.3f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale='min({max_width},iw)':-2",
+            "-q:v",
+            "3",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ]
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode == 0 and len(proc.stdout) > 256 and proc.stdout[:2] == b"\xff\xd8":
+            return proc.stdout
+        last_err = proc.stderr.decode("utf-8", errors="ignore").strip()[:220]
+
+    raise RuntimeError(f"Could not extract frame at {target:.2f}s ({last_err or 'empty output'})")

@@ -15,7 +15,12 @@ from typing import Any
 
 import httpx
 
-from extractor import ExtractedVideoData, format_mmss
+from extractor import (
+    ExtractedVideoData,
+    encode_jpeg_data_url,
+    extract_video_frame_jpeg,
+    format_mmss,
+)
 
 logger = logging.getLogger("mise_ai.gemini")
 
@@ -53,6 +58,7 @@ RECIPE_JSON_PROMPT_CONTRACT = """Return ONLY a valid JSON object (no markdown fe
   "title": "Descriptive Dish Name",
   "subtitle": "Appetizing one-sentence summary",
   "coverEmoji": "🍪",
+  "heroThumbnailSeconds": 48,
   "prepMinutes": 15,
   "cookMinutes": 12,
   "difficulty": "easy",
@@ -120,6 +126,7 @@ Strict Culinary & Formatting Rules:
    - For same-unit ranges like `10-12 minutes`, use the midpoint (`11 min` -> `660` sec).
    - For mixed-unit ranges like `30 minutes - 1 hour`, use the safe lower bound (`30 min` -> `1800` sec).
 9. **Visual Timestamp Matching:** When a video is attached, WATCH the video frames carefully and align each step's `timestampStartSeconds` and `timestampEndSeconds` to the EXACT on-screen moment that specific action happens (e.g., creaming butter & sugar vs. folding dry ingredients vs. scooping vs. baking). Never guess evenly spaced timestamps if the video shows the actual timing!
+10. **Finished-Dish Hero Thumbnail (`heroThumbnailSeconds`):** Return `heroThumbnailSeconds` (a number in seconds, typically between 75% and 95% of the video duration) pointing to the clearest, sharpest, best-lit shot of the **finished dish**—avoiding blurry `0:00` intro frames, raw ingredients, or talking-head intros.
 """
 
 
@@ -293,9 +300,10 @@ def build_video_extraction_prompt(video: ExtractedVideoData, has_visual_video: b
         "IMPORTANT: The actual video file is attached! Visually watch every scene in the video "
         "so that each step's `timestampStartSeconds` and `timestampEndSeconds` accurately match "
         "the EXACT seconds that cooking action appears on screen (e.g., creaming butter/sugar vs. "
-        "folding chocolate chips vs. scooping dough vs. baking)."
+        "folding chocolate chips vs. scooping dough vs. baking), AND set `heroThumbnailSeconds` to "
+        "the exact second (typically 75%–95% through the video) with the sharpest, best-lit shot of the finished dish."
         if has_visual_video
-        else "Align each step's `timestampStartSeconds` and `timestampEndSeconds` to the subtitle cues and video duration."
+        else "Align each step's `timestampStartSeconds` and `timestampEndSeconds` to the subtitle cues and video duration, and estimate `heroThumbnailSeconds` near the finished-dish reveal (75%–95% of video duration)."
     )
     return f"""You are an expert culinary AI assistant extracting an exact, cookable structured recipe from a social media cooking video.
 
@@ -559,6 +567,42 @@ def normalize_to_flutter_recipe(
     if difficulty_raw not in ("easy", "medium", "hard"):
         difficulty_raw = "easy"
 
+    # Compute heroThumbnailSeconds (best finished-dish frame, avoiding blurry 0:00 intros)
+    hero_thumb_sec: float | None = None
+    raw_hero = gemini_data.get("heroThumbnailSeconds")
+    if isinstance(raw_hero, (int, float)) and raw_hero >= 0:
+        hero_thumb_sec = float(raw_hero)
+    elif isinstance(raw_hero, str):
+        try:
+            parsed_hero = float(raw_hero.strip())
+            if parsed_hero >= 0:
+                hero_thumb_sec = parsed_hero
+        except ValueError:
+            pass
+
+    if max_duration is not None and max_duration > 0:
+        if hero_thumb_sec is None or (max_duration >= 6 and hero_thumb_sec < 1.0):
+            hero_thumb_sec = round(max_duration * 0.85, 1)
+        else:
+            hero_thumb_sec = round(min(max(0.0, hero_thumb_sec), max(0.0, max_duration - 0.5)), 2)
+
+    cover_image_url: str | None = video.thumbnail_url if video else None
+    if (
+        video is not None
+        and video.video_file_path is not None
+        and video.video_file_path.exists()
+    ):
+        frame_ts = hero_thumb_sec if hero_thumb_sec is not None else 2.0
+        try:
+            jpeg_bytes = extract_video_frame_jpeg(
+                video.video_file_path,
+                frame_ts,
+                max_width=720,
+            )
+            cover_image_url = encode_jpeg_data_url(jpeg_bytes)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Auto hero-frame extraction failed at %.2fs: %s", frame_ts, exc)
+
     return {
         "id": recipe_id,
         "title": str(gemini_data.get("title") or (video.title if video else "Imported Recipe")).strip(),
@@ -566,7 +610,9 @@ def normalize_to_flutter_recipe(
             gemini_data.get("subtitle")
             or (f"Extracted from {video.creator} via yt-dlp & Gemini AI." if video else "Structured with Gemini AI.")
         ).strip(),
-        "coverImageUrl": video.thumbnail_url if video else None,
+        "coverImageUrl": cover_image_url,
+        "imageUrl": cover_image_url,
+        "heroThumbnailSeconds": hero_thumb_sec,
         "accentGradientColors": _palette_for_categories(categories),
         "coverEmoji": str(gemini_data.get("coverEmoji") or "🍳").strip(),
         "sourceType": video.platform if video else "textPaste",

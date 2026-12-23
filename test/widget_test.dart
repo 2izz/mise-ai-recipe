@@ -18,6 +18,8 @@ import 'package:mise_ai_recipe/state/app_state.dart';
 import 'package:mise_ai_recipe/theme/app_theme.dart';
 import 'package:mise_ai_recipe/widgets/inline_step_text.dart';
 import 'package:mise_ai_recipe/widgets/kawaii_pot_mascot.dart';
+import 'package:mise_ai_recipe/widgets/recipe_cover_art.dart';
+import 'package:mise_ai_recipe/widgets/thumbnail_picker_modal.dart';
 
 void main() {
   setUpAll(() {
@@ -705,6 +707,99 @@ Instructions:
         expect(appState.recipes.length, 1);
       },
     );
+
+    testWidgets(
+      'supports Change Cover thumbnail picker modal from Recipe Overview & Editor and saves captured video frame',
+      (tester) async {
+        tester.view.physicalSize = const Size(430, 932);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final appState = AppState();
+        await tester.runAsync(() => appState.initialize());
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MiseAiRecipeApp(
+            appState: appState,
+            showSplashOnStart: false,
+            enableAmbientAnimations: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final targetRecipe = appState.recipes.first;
+        // Open Recipe Overview
+        await tester.tap(find.text(targetRecipe.title));
+        await tester.pumpAndSettle();
+
+        // Verify Change Cover button is in Recipe Detail top-right action bar
+        expect(find.byTooltip('Change Cover'), findsOneWidget);
+        await tester.tap(find.byTooltip('Change Cover'));
+        await tester.pumpAndSettle();
+
+        // Modal shows timeline scrubber, presets, and Use This Frame CTA
+        expect(find.text('Choose Thumbnail from Video'), findsOneWidget);
+        expect(find.byType(Slider), findsOneWidget);
+        expect(find.text('25%'), findsOneWidget);
+        expect(find.text('50%'), findsOneWidget);
+        expect(find.text('75%'), findsOneWidget);
+        expect(find.text('90%'), findsOneWidget);
+        expect(find.textContaining('Finished Dish'), findsOneWidget);
+        expect(find.text('Use This Frame'), findsOneWidget);
+        expect(find.text('Upload Photo Instead'), findsOneWidget);
+
+        // Close modal and verify Change Cover button also exists inside Edit Recipe
+        await tester.tap(find.byTooltip('Close'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('Edit Recipe'));
+        await tester.pumpAndSettle();
+        expect(find.text('Change Cover'), findsOneWidget);
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+
+        // Verify server-side GET /video-frame capture saves base64 cover to local storage
+        final fakePngB64 = base64Encode(_FakeHttpClient.transparentPng);
+        final fakeDataUrl = 'data:image/png;base64,$fakePngB64';
+        Uri? capturedFrameUri;
+        final mockClient = MockClient((request) async {
+          capturedFrameUri = request.url;
+          return http.Response(
+            jsonEncode({
+              'dataUrl': fakeDataUrl,
+              'timestampSeconds': 38.0,
+              'bytes': _FakeHttpClient.transparentPng.length,
+            }),
+            200,
+          );
+        });
+
+        final overviewContext = tester.element(find.byTooltip('Change Cover'));
+        unawaited(
+          showThumbnailPickerModal(
+            overviewContext,
+            recipe: targetRecipe,
+            httpClient: mockClient,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('90%'));
+        await tester.pump();
+        await tester.tap(find.text('Use This Frame'));
+        await tester.pumpAndSettle();
+
+        expect(capturedFrameUri?.path, '/video-frame');
+        expect(capturedFrameUri?.queryParameters['format'], 'data_url');
+        final updated = appState.getRecipeById(targetRecipe.id);
+        expect(updated?.coverImageUrl, fakeDataUrl);
+
+        // Verify RecipeCoverArt renders inline base64 data URLs via Image.memory
+        expect(find.byType(RecipeCoverArt), findsWidgets);
+      },
+    );
   });
 }
 
@@ -718,7 +813,7 @@ class _FakeHttpClient implements HttpClient {
   @override
   bool autoUncompress = true;
 
-  static const _transparentPng = <int>[
+  static const transparentPng = <int>[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
     0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
@@ -732,7 +827,7 @@ class _FakeHttpClient implements HttpClient {
 
   @override
   Future<HttpClientRequest> getUrl(Uri url) async =>
-      _FakeHttpClientRequest(_transparentPng);
+      _FakeHttpClientRequest(transparentPng);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

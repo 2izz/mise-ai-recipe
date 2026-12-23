@@ -10,6 +10,7 @@ import '../widgets/delete_recipe_dialog.dart';
 import '../widgets/inline_step_text.dart';
 import '../widgets/recipe_cover_art.dart';
 import '../widgets/substitution_sheet.dart';
+import '../widgets/thumbnail_picker_modal.dart';
 import 'cook_mode_screen.dart';
 import 'recipe_editor_screen.dart';
 
@@ -134,6 +135,25 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
               ),
             ),
             actions: [
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: CircleAvatar(
+                  backgroundColor: Colors.black.withValues(alpha: 0.48),
+                  child: IconButton(
+                    tooltip: 'Change Cover',
+                    icon: const Icon(
+                      Icons.photo_camera_outlined,
+                      color: Colors.white,
+                      size: 20,
+                    ),
+                    onPressed: () {
+                      HapticFeedback.lightImpact();
+                      showThumbnailPickerModal(context, recipe: recipe);
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: CircleAvatar(

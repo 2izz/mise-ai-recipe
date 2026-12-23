@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -16,7 +17,9 @@ from extractor import (
     ExtractedVideoData,
     VideoBlockedError,
     detect_platform,
+    extract_video_frame_jpeg,
     parse_subtitles_to_timestamped_lines,
+    resolve_ffmpeg_exe,
 )
 from gemini_client import (
     clear_model_cache,
@@ -453,3 +456,145 @@ async def test_gemini_attaches_inline_mp4_for_visual_timestamp_matching(tmp_path
     # Fallback regex auto-populated 660s timer for "10-12 minutes" even when Gemini omitted timers
     assert recipe["steps"][0]["timers"][0]["durationSeconds"] == 660
     assert recipe["steps"][0]["timerSeconds"] == 660
+
+
+def _create_tiny_test_mp4(target: Path) -> Path:
+    ffmpeg_exe = resolve_ffmpeg_exe()
+    assert ffmpeg_exe is not None, "imageio-ffmpeg must provide a usable ffmpeg binary"
+    proc = subprocess.run(
+        [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=orange:s=320x180:d=3",
+            "-pix_fmt",
+            "yuv420p",
+            str(target),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    assert proc.returncode == 0
+    return target
+
+
+def test_video_frame_endpoint_extracts_real_jpeg_and_data_url(tmp_path: Path) -> None:
+    real_mp4 = _create_tiny_test_mp4(tmp_path / "dish.mp4")
+
+    # Direct extractor check
+    jpeg = extract_video_frame_jpeg(real_mp4, 2.2)
+    assert jpeg[:2] == b"\xff\xd8"
+    assert len(jpeg) > 500
+
+    with patch.object(backend_main, "get_cached_video_path", return_value=real_mp4):
+        client = TestClient(backend_main.app)
+
+        # Raw image/jpeg response
+        res_jpeg = client.get(
+            "/video-frame",
+            params={"url": "https://www.tiktok.com/@chef/video/42", "t": 2.4},
+        )
+        assert res_jpeg.status_code == 200
+        assert res_jpeg.headers["content-type"].startswith("image/jpeg")
+        assert res_jpeg.content[:2] == b"\xff\xd8"
+
+        # JSON base64 data_url response
+        res_json = client.get(
+            "/video-frame",
+            params={
+                "url": "https://www.tiktok.com/@chef/video/42",
+                "t": 2.4,
+                "format": "data_url",
+            },
+        )
+        assert res_json.status_code == 200
+        payload = res_json.json()
+        assert payload["dataUrl"].startswith("data:image/jpeg;base64,")
+        assert payload["timestampSeconds"] == 2.4
+        assert payload["bytes"] > 500
+
+
+@pytest.mark.anyio
+async def test_auto_hero_thumbnail_extracts_finished_dish_frame_over_platform_url(
+    tmp_path: Path,
+) -> None:
+    real_mp4 = _create_tiny_test_mp4(tmp_path / "finished_cookies.mp4")
+    sample_recipe = {
+        "title": "Bakery Cookies",
+        "subtitle": "Golden finished cookies",
+        "coverEmoji": "🍪",
+        "heroThumbnailSeconds": 2.5,
+        "prepMinutes": 10,
+        "cookMinutes": 11,
+        "difficulty": "easy",
+        "servings": 6,
+        "servingUnit": "cookies",
+        "categories": ["Baking"],
+        "ingredients": [
+            {"name": "Butter", "quantity": 1, "unit": "cup", "grams": 227, "aisle": "Dairy"}
+        ],
+        "steps": [
+            {
+                "stepNumber": 1,
+                "title": "Bake",
+                "instruction": "Bake at 185°C (365°F) for 10-12 minutes.",
+                "timestampStartSeconds": 1,
+                "timestampEndSeconds": 3,
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/v1beta/models?" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "models/gemini-3.5-flash-lite",
+                            "supportedGenerationMethods": ["generateContent"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": json.dumps(sample_recipe)}]},
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as mock_http:
+        video = ExtractedVideoData(
+            url="https://www.tiktok.com/@baker/video/999",
+            platform="tiktok",
+            title="Bakery Cookies",
+            creator="@baker",
+            description="Bake at 185C for 10-12 min",
+            thumbnail_url="https://example.com/blurry_0_00_intro.jpg",
+            duration_seconds=3,
+            video_file_path=real_mp4,
+        )
+        recipe, _ = await extract_recipe_with_gemini(
+            video,
+            api_key="TEST_KEY",
+            http_client=mock_http,
+            retry_delay_seconds=0,
+        )
+
+    assert recipe["heroThumbnailSeconds"] == 2.5
+    assert recipe["coverImageUrl"].startswith("data:image/jpeg;base64,")
+    assert recipe["imageUrl"] == recipe["coverImageUrl"]
+    assert "blurry_0_00_intro" not in recipe["coverImageUrl"]

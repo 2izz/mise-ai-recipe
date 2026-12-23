@@ -13,13 +13,15 @@ from typing import Any
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from extractor import (
     VideoBlockedError,
     download_video_to_cache,
+    encode_jpeg_data_url,
     extract_video_data,
+    extract_video_frame_jpeg,
     get_cached_video_path,
 )
 from gemini_client import extract_recipe_with_gemini
@@ -62,6 +64,7 @@ class ExtractVideoMetadata(BaseModel):
     hasSubtitles: bool
     hasDescription: bool
     hasVideoStream: bool = False
+    heroThumbnailSeconds: float | None = None
     modelUsed: str
     warnings: list[str] = Field(default_factory=list)
     extractorNote: str
@@ -184,6 +187,55 @@ async def video_stream(
     )
 
 
+@app.get("/video-frame")
+async def video_frame(
+    url: str = Query(..., min_length=8, description="Source video URL"),
+    t: float = Query(0.0, ge=0.0, description="Timestamp in seconds to capture"),
+    format: str = Query("jpeg", description="'jpeg' (raw image/jpeg) or 'data_url' (JSON base64 data URL)"),
+) -> Response:
+    """Extracts a crisp JPEG frame at timestamp `t` seconds from the cached video."""
+    clean_url = url.strip()
+    if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Invalid video URL.")
+
+    video_path = get_cached_video_path(clean_url)
+    if video_path is None:
+        try:
+            video_path = await asyncio.to_thread(download_video_to_cache, clean_url)
+        except VideoBlockedError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Video unavailable for frame capture: {exc}") from exc
+
+    try:
+        jpeg_bytes = await asyncio.to_thread(extract_video_frame_jpeg, video_path, t)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Frame extraction failed: {exc}") from exc
+
+    if format.lower() in ("data_url", "dataurl", "json", "base64"):
+        return JSONResponse(
+            content={
+                "dataUrl": encode_jpeg_data_url(jpeg_bytes),
+                "timestampSeconds": round(t, 2),
+                "bytes": len(jpeg_bytes),
+            },
+            headers={
+                "Cache-Control": "public, max-age=3600",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "Access-Control-Allow-Origin": "*",
+            "Content-Length": str(len(jpeg_bytes)),
+        },
+    )
+
+
 @app.post("/extract-video", response_model=ExtractVideoResponse)
 async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
     url = payload.url.strip()
@@ -256,6 +308,7 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             hasSubtitles=bool(video_data.timestamped_subtitles),
             hasDescription=bool(video_data.description),
             hasVideoStream=video_data.video_file_path is not None,
+            heroThumbnailSeconds=recipe_json.get("heroThumbnailSeconds"),
             modelUsed=model_used,
             warnings=video_data.warnings,
             extractorNote=f"Extracted via yt-dlp ({source_summary}) & {model_used}!",
