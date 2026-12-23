@@ -575,10 +575,17 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
               padding: const EdgeInsets.fromLTRB(20, 26, 20, 10),
               child: Row(
                 children: [
-                  Text('Preparation Steps', style: theme.textTheme.headlineSmall),
-                  const Spacer(),
+                  Expanded(
+                    child: Text(
+                      'Preparation Steps',
+                      style: theme.textTheme.headlineSmall,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
                   Text(
-                    '${recipe.steps.length} steps',
+                    '${recipe.steps.length} ${recipe.steps.length == 1 ? 'step' : 'steps'}',
                     style: theme.textTheme.labelMedium,
                   ),
                 ],

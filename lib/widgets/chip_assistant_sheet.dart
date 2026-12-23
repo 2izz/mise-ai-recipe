@@ -98,17 +98,25 @@ class _PeekingChipOverlayState extends State<PeekingChipOverlay> {
   }
 }
 
-/// Optional photo picker override for testing without native platform channels.
+/// Optional single-photo picker override for testing without native channels.
 typedef ChipPhotoPickerOverride = Future<Uint8List?> Function(
   ImageSource source,
 );
 
+/// Optional multi-photo picker override for testing up to 4 attached screenshots.
+typedef ChipMultiPhotoPickerOverride = Future<List<Uint8List>> Function(
+  ImageSource source,
+  int maxCount,
+);
+
 /// Opens the sleek "Ask Chip" editorial bottom-sheet kitchen chatbot supporting
-/// multimodal photo inspection and full Gemini Function Calling app control.
+/// multimodal multi-photo inspection (up to 4 images) and full Gemini Function
+/// Calling app control.
 Future<void> showChipAssistantSheet(
   BuildContext context, {
   Recipe? currentRecipe,
   ChipPhotoPickerOverride? photoPickerOverride,
+  ChipMultiPhotoPickerOverride? multiPhotoPickerOverride,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -122,6 +130,7 @@ Future<void> showChipAssistantSheet(
     builder: (ctx) => _ChipAssistantSheetBody(
       currentRecipe: currentRecipe,
       photoPickerOverride: photoPickerOverride,
+      multiPhotoPickerOverride: multiPhotoPickerOverride,
     ),
   );
 }
@@ -141,13 +150,13 @@ class _AttachedPhoto {
 class _ChatMessage {
   final String role; // 'user' | 'chip'
   final String text;
-  final _AttachedPhoto? photo;
+  final List<_AttachedPhoto> photos;
   final List<String> actionPills;
 
   const _ChatMessage({
     required this.role,
     required this.text,
-    this.photo,
+    this.photos = const [],
     this.actionPills = const [],
   });
 }
@@ -155,10 +164,12 @@ class _ChatMessage {
 class _ChipAssistantSheetBody extends StatefulWidget {
   final Recipe? currentRecipe;
   final ChipPhotoPickerOverride? photoPickerOverride;
+  final ChipMultiPhotoPickerOverride? multiPhotoPickerOverride;
 
   const _ChipAssistantSheetBody({
     this.currentRecipe,
     this.photoPickerOverride,
+    this.multiPhotoPickerOverride,
   });
 
   @override
@@ -167,10 +178,12 @@ class _ChipAssistantSheetBody extends StatefulWidget {
 }
 
 class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
+  static const int maxAttachedPhotos = 4;
+
   final _inputCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
   final List<_ChatMessage> _messages = [];
-  _AttachedPhoto? _pendingPhoto;
+  final List<_AttachedPhoto> _pendingPhotos = [];
   bool _isTyping = false;
   bool _isAttachingPhoto = false;
   VoidCallback? _deferredNavigation;
@@ -213,8 +226,20 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
     if (_isAttachingPhoto || _isTyping) return;
     HapticFeedback.lightImpact();
 
-    if (widget.photoPickerOverride != null) {
-      await _pickAndCompressPhoto(ImageSource.gallery);
+    final remaining = maxAttachedPhotos - _pendingPhotos.length;
+    if (remaining <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('You can attach up to 4 photos per message.'),
+        ),
+      );
+      return;
+    }
+
+    if (widget.multiPhotoPickerOverride != null ||
+        widget.photoPickerOverride != null) {
+      await _pickAndCompressPhotos(ImageSource.gallery);
       return;
     }
 
@@ -232,7 +257,14 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
             children: [
               ListTile(
                 leading: const Icon(Icons.photo_library_outlined),
-                title: const Text('Choose from Photo Library'),
+                title: Text(
+                  remaining > 1
+                      ? 'Choose Photos / Screenshots (up to $remaining)'
+                      : 'Choose from Photo Library',
+                ),
+                subtitle: const Text(
+                  'Select multiple Reel screenshots to build one recipe',
+                ),
                 onTap: () => Navigator.of(ctx).pop(ImageSource.gallery),
               ),
               ListTile(
@@ -247,47 +279,70 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
     );
 
     if (chosen != null && mounted) {
-      await _pickAndCompressPhoto(chosen);
+      await _pickAndCompressPhotos(chosen);
     }
   }
 
-  Future<void> _pickAndCompressPhoto(ImageSource source) async {
+  Future<void> _pickAndCompressPhotos(ImageSource source) async {
+    final remaining = maxAttachedPhotos - _pendingPhotos.length;
+    if (remaining <= 0) return;
+
     setState(() => _isAttachingPhoto = true);
     try {
-      Uint8List? rawBytes;
-      if (widget.photoPickerOverride != null) {
-        rawBytes = await widget.photoPickerOverride!(source);
+      final rawList = <Uint8List>[];
+      if (widget.multiPhotoPickerOverride != null) {
+        final picked =
+            await widget.multiPhotoPickerOverride!(source, remaining);
+        rawList.addAll(picked.where((b) => b.isNotEmpty).take(remaining));
+      } else if (widget.photoPickerOverride != null) {
+        final single = await widget.photoPickerOverride!(source);
+        if (single != null && single.isNotEmpty) {
+          rawList.add(single);
+        }
+      } else if (source == ImageSource.gallery) {
+        final picked =
+            await pickMultipleImagesFromLibrary(maxImages: remaining);
+        rawList.addAll(picked.where((b) => b.isNotEmpty).take(remaining));
       } else {
         final picker = ImagePicker();
         final xfile = await picker.pickImage(
-          source: source,
+          source: ImageSource.camera,
           maxWidth: 1024,
           maxHeight: 1024,
           imageQuality: 85,
         );
         if (xfile != null) {
-          rawBytes = await xfile.readAsBytes();
+          final bytes = await xfile.readAsBytes();
+          if (bytes.isNotEmpty) rawList.add(bytes);
         }
       }
 
-      if (rawBytes == null || rawBytes.isEmpty) {
+      if (rawList.isEmpty) {
         if (mounted) setState(() => _isAttachingPhoto = false);
         return;
       }
 
-      final compressed = await compressImageForChat(
-        rawBytes,
-        maxDimension: 1024,
-        quality: 0.82,
-      );
+      final compressedPhotos = <_AttachedPhoto>[];
+      for (final rawBytes in rawList) {
+        final compressed = await compressImageForChat(
+          rawBytes,
+          maxDimension: 1024,
+          quality: 0.82,
+        );
+        compressedPhotos.add(
+          _AttachedPhoto(
+            bytes: compressed.bytes,
+            base64Data: compressed.base64Data,
+            mimeType: compressed.mimeType,
+          ),
+        );
+      }
+
       if (!mounted) return;
       setState(() {
         _isAttachingPhoto = false;
-        _pendingPhoto = _AttachedPhoto(
-          bytes: compressed.bytes,
-          base64Data: compressed.base64Data,
-          mimeType: compressed.mimeType,
-        );
+        final roomLeft = maxAttachedPhotos - _pendingPhotos.length;
+        _pendingPhotos.addAll(compressedPhotos.take(roomLeft));
       });
     } catch (_) {
       if (!mounted) return;
@@ -295,7 +350,8 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           behavior: SnackBarBehavior.floating,
-          content: Text('Could not access camera or photo library on this device.'),
+          content:
+              Text('Could not access camera or photo library on this device.'),
         ),
       );
     }
@@ -765,8 +821,8 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
 
   Future<void> _sendMessage([String? preset]) async {
     final text = (preset ?? _inputCtrl.text).trim();
-    final photo = _pendingPhoto;
-    if ((text.isEmpty && photo == null) || _isTyping) return;
+    final photos = List<_AttachedPhoto>.from(_pendingPhotos);
+    if ((text.isEmpty && photos.isEmpty) || _isTyping) return;
 
     final app = AppStateScope.read(context);
     final history = _messages
@@ -774,8 +830,13 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
           (m) => ChipChatTurn(
             role: m.role == 'user' ? 'user' : 'model',
             text: m.text,
-            imageBase64: m.photo?.base64Data,
-            imageMimeType: m.photo?.mimeType,
+            images: [
+              for (final p in m.photos)
+                ChipImageAttachment(
+                  base64Data: p.base64Data,
+                  mimeType: p.mimeType,
+                ),
+            ],
           ),
         )
         .toList();
@@ -784,15 +845,19 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
     HapticFeedback.lightImpact();
     _deferredNavigation = null;
 
+    final defaultPhotoPrompt = photos.length > 1
+        ? 'Build a recipe from these ${photos.length} screenshots!'
+        : 'Take a look at this photo!';
+
     setState(() {
       _messages.add(
         _ChatMessage(
           role: 'user',
-          text: text.isNotEmpty ? text : 'Take a look at this photo!',
-          photo: photo,
+          text: text.isNotEmpty ? text : defaultPhotoPrompt,
+          photos: photos,
         ),
       );
-      _pendingPhoto = null;
+      _pendingPhotos.clear();
       _isTyping = true;
     });
     _scrollToBottom();
@@ -804,8 +869,13 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
         apiKey: app.geminiApiKey,
         savedRecipes: app.recipes,
         currentRecipe: widget.currentRecipe,
-        imageBase64: photo?.base64Data,
-        imageMimeType: photo?.mimeType ?? 'image/jpeg',
+        images: [
+          for (final p in photos)
+            ChipImageAttachment(
+              base64Data: p.base64Data,
+              mimeType: p.mimeType,
+            ),
+        ],
         onExecuteTool: _executeChipTool,
       );
       if (!mounted) return;
@@ -939,53 +1009,107 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
                 ),
               ),
 
-            // Removable Attached Photo Preview Chip above input bar
-            if (_pendingPhoto != null)
+            // Removable Attached Photos Preview Strip (up to 4 images) above input bar
+            if (_pendingPhotos.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                 child: Align(
                   alignment: Alignment.centerLeft,
                   child: Container(
                     key: const Key('chip_photo_preview_chip'),
-                    padding: const EdgeInsets.all(6),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
                     decoration: AppTheme.editorialCard(
                       context,
                       radius: 14,
                       elevated: false,
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(9),
-                          child: Image.memory(
-                            _pendingPhoto!.bytes,
-                            width: 48,
-                            height: 48,
-                            fit: BoxFit.cover,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (var i = 0; i < _pendingPhotos.length; i++) ...[
+                            Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(9),
+                                  child: Image.memory(
+                                    _pendingPhotos[i].bytes,
+                                    width: 50,
+                                    height: 50,
+                                    fit: BoxFit.cover,
+                                  ),
+                                ),
+                                Positioned(
+                                  top: -5,
+                                  right: -5,
+                                  child: GestureDetector(
+                                    key: Key('chip_remove_photo_$i'),
+                                    onTap: () => setState(
+                                      () => _pendingPhotos.removeAt(i),
+                                    ),
+                                    child: Container(
+                                      width: 20,
+                                      height: 20,
+                                      decoration: BoxDecoration(
+                                        color: theme.colorScheme.onSurface,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: theme.colorScheme.surface,
+                                          width: 1.5,
+                                        ),
+                                      ),
+                                      child: Icon(
+                                        Icons.close_rounded,
+                                        size: 12,
+                                        color: theme.colorScheme.surface,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(width: 10),
+                          ],
+                          Text(
+                            _pendingPhotos.length == 1
+                                ? '1/4 photo'
+                                : '${_pendingPhotos.length}/4 photos',
+                            style: AppTheme.tabular(
+                              theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurface,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 10),
-                        Text(
-                          'Photo attached',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurface,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        IconButton(
-                          tooltip: 'Remove photo',
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 28,
-                            minHeight: 28,
-                          ),
-                          onPressed: () => setState(() => _pendingPhoto = null),
-                          icon: const Icon(Icons.close_rounded, size: 17),
-                        ),
-                      ],
+                          if (_pendingPhotos.length < maxAttachedPhotos) ...[
+                            const SizedBox(width: 8),
+                            GestureDetector(
+                              onTap: _isAttachingPhoto
+                                  ? null
+                                  : _showPhotoSourcePicker,
+                              child: Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: theme.colorScheme.primary
+                                      .withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(9),
+                                ),
+                                child: Icon(
+                                  Icons.add_rounded,
+                                  size: 18,
+                                  color: theme.colorScheme.primary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -1010,32 +1134,59 @@ class _ChipAssistantSheetBodyState extends State<_ChipAssistantSheetBody> {
                         ? null
                         : _showPhotoSourcePicker,
                     child: Tooltip(
-                      message: 'Attach photo or take picture',
-                      child: Container(
-                        key: const Key('chip_attach_photo_button'),
-                        width: 42,
-                        height: 42,
-                        decoration: AppTheme.editorialCard(
-                          context,
-                          radius: 12,
-                          elevated: false,
-                        ),
-                        child: _isAttachingPhoto
-                            ? Padding(
-                                padding: const EdgeInsets.all(11),
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
+                      message: 'Attach up to 4 photos or screenshots',
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Container(
+                            key: const Key('chip_attach_photo_button'),
+                            width: 42,
+                            height: 42,
+                            decoration: AppTheme.editorialCard(
+                              context,
+                              radius: 12,
+                              elevated: false,
+                            ),
+                            child: _isAttachingPhoto
+                                ? Padding(
+                                    padding: const EdgeInsets.all(11),
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: theme.colorScheme.primary,
+                                    ),
+                                  )
+                                : Icon(
+                                    Icons.add_a_photo_outlined,
+                                    size: 20,
+                                    color: _pendingPhotos.isNotEmpty
+                                        ? theme.colorScheme.primary
+                                        : theme.colorScheme.onSurface
+                                            .withValues(alpha: 0.72),
+                                  ),
+                          ),
+                          if (_pendingPhotos.isNotEmpty)
+                            Positioned(
+                              top: -4,
+                              right: -4,
+                              child: Container(
+                                width: 18,
+                                height: 18,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
                                   color: theme.colorScheme.primary,
+                                  shape: BoxShape.circle,
                                 ),
-                              )
-                            : Icon(
-                                Icons.add_a_photo_outlined,
-                                size: 20,
-                                color: _pendingPhoto != null
-                                    ? theme.colorScheme.primary
-                                    : theme.colorScheme.onSurface
-                                        .withValues(alpha: 0.72),
+                                child: Text(
+                                  '${_pendingPhotos.length}',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
                               ),
+                            ),
+                        ],
                       ),
                     ),
                   ),
@@ -1190,7 +1341,7 @@ class _MessageBubble extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (message.photo != null) ...[
+                      if (message.photos.length == 1) ...[
                         ClipRRect(
                           borderRadius: BorderRadius.circular(10),
                           child: ConstrainedBox(
@@ -1199,10 +1350,28 @@ class _MessageBubble extends StatelessWidget {
                               maxHeight: 180,
                             ),
                             child: Image.memory(
-                              message.photo!.bytes,
+                              message.photos.first.bytes,
                               fit: BoxFit.cover,
                             ),
                           ),
+                        ),
+                        if (message.text.isNotEmpty) const SizedBox(height: 8),
+                      ] else if (message.photos.length > 1) ...[
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final photo in message.photos)
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(10),
+                                child: Image.memory(
+                                  photo.bytes,
+                                  width: 96,
+                                  height: 96,
+                                  fit: BoxFit.cover,
+                                ),
+                              ),
+                          ],
                         ),
                         if (message.text.isNotEmpty) const SizedBox(height: 8),
                       ],

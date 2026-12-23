@@ -90,3 +90,64 @@ Future<({Uint8List bytes, String base64Data, String mimeType})>
     mimeType: 'image/jpeg',
   );
 }
+
+/// Opens a native multi-select photo picker (`accept="image/*"`, `multiple: true`)
+/// on Web / iOS Safari and returns up to [maxImages] selected raw image byte arrays.
+Future<List<Uint8List>> pickMultipleImagesFromLibrary({
+  int maxImages = 4,
+}) async {
+  final completer = Completer<List<Uint8List>>();
+  final input = web.HTMLInputElement()
+    ..type = 'file'
+    ..accept = 'image/*'
+    ..multiple = true
+    ..style.display = 'none';
+
+  void completeOnce(List<Uint8List> value) {
+    if (!completer.isCompleted) {
+      input.remove();
+      completer.complete(value);
+    }
+  }
+
+  input.addEventListener(
+    'change',
+    ((web.Event _) {
+      final files = input.files;
+      if (files == null || files.length == 0) {
+        completeOnce(const []);
+        return;
+      }
+      final count = math.min(files.length, maxImages);
+      Future<void>(() async {
+        final results = <Uint8List>[];
+        for (var i = 0; i < count; i++) {
+          final file = files.item(i);
+          if (file == null) continue;
+          try {
+            final jsBuf = await file.arrayBuffer().toDart;
+            final bytes = jsBuf.toDart.asUint8List();
+            if (bytes.isNotEmpty) {
+              results.add(bytes);
+            }
+          } catch (_) {
+            // Skip unreadable file cleanly
+          }
+        }
+        completeOnce(results);
+      });
+    }).toJS,
+  );
+
+  input.addEventListener(
+    'cancel',
+    ((web.Event _) {
+      completeOnce(const []);
+    }).toJS,
+  );
+
+  web.document.body?.append(input);
+  input.click();
+
+  return completer.future;
+}

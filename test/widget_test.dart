@@ -13,9 +13,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mise_ai_recipe/data/sample_recipes.dart';
 import 'package:mise_ai_recipe/main.dart';
 import 'package:mise_ai_recipe/models/recipe.dart';
+import 'package:mise_ai_recipe/screens/import_modal.dart';
 import 'package:mise_ai_recipe/services/gemini_recipe_service.dart';
 import 'package:mise_ai_recipe/services/local_storage_service.dart';
 import 'package:mise_ai_recipe/services/timer_manager.dart';
+import 'package:mise_ai_recipe/services/web_video_picker.dart';
 import 'package:mise_ai_recipe/state/app_state.dart';
 import 'package:mise_ai_recipe/theme/app_theme.dart';
 import 'package:mise_ai_recipe/widgets/chip_assistant_sheet.dart';
@@ -511,6 +513,7 @@ Instructions:
         await tester.pumpAndSettle();
         expect(find.text('Import Recipe'), findsWidgets);
         expect(find.text('Video Link'), findsOneWidget);
+        expect(find.text('Upload Video'), findsOneWidget);
         expect(find.text('Paste Text'), findsOneWidget);
         expect(find.text('Smart AI Importer'), findsNothing);
 
@@ -1143,6 +1146,257 @@ Instructions:
           appState.timerManager.dismissTimer(t.id);
         }
         await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'Upload Video tab uploads .mp4/.mov to POST /extract-video-file and saves recipe with synced clips',
+      (tester) async {
+        tester.view.physicalSize = const Size(430, 932);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        Uri? capturedUploadUri;
+        String? capturedContentType;
+
+        final mockClient = MockClient((request) async {
+          capturedUploadUri = request.url;
+          capturedContentType = request.headers['content-type'];
+          return http.Response(
+            jsonEncode({
+              'recipe': {
+                'id': 'rec_uploaded_reel_1',
+                'title': 'Instagram Matcha White Choc Cookies',
+                'subtitle': 'Extracted from uploaded Reel video frames',
+                'coverImageUrl':
+                    'data:image/png;base64,${base64Encode(_FakeHttpClient.transparentPng)}',
+                'accentGradientColors': [0xFF6BCB77, 0xFF2B6E5C],
+                'coverEmoji': '🍪',
+                'sourceType': 'webVideo',
+                'sourceUrl': 'mise-upload://upload_abc12345',
+                'sourceCreator': 'Uploaded Video',
+                'prepMinutes': 12,
+                'cookMinutes': 11,
+                'difficulty': 'easy',
+                'servings': 6,
+                'servingUnit': 'cookies',
+                'categories': ['Baking', 'Desserts'],
+                'ingredients': [
+                  {
+                    'id': 'ing_1',
+                    'name': 'All-purpose flour',
+                    'quantity': 1.5,
+                    'unit': 'cups',
+                    'grams': 180,
+                    'aisle': 'Baking',
+                    'substitutions': [],
+                  },
+                ],
+                'steps': [
+                  {
+                    'id': 'step_1',
+                    'stepNumber': 1,
+                    'title': 'Bake Matcha Cookies',
+                    'instruction': 'Bake at 185°C (365°F) for 10-12 minutes.',
+                    'timestamp': {
+                      'startSeconds': 14,
+                      'endSeconds': 26,
+                      'caption': 'Baking until crisp edges',
+                      'visualCue': 'Golden rim, soft green center',
+                    },
+                    'timerSeconds': 660,
+                    'timers': [
+                      {'id': 't0', 'label': 'Bake', 'durationSeconds': 660},
+                    ],
+                  },
+                ],
+                'createdAt': '2026-12-23T00:00:00Z',
+              },
+              'metadata': {
+                'platform': 'webVideo',
+                'durationSeconds': 32,
+                'hasSubtitles': false,
+                'hasDescription': false,
+                'hasVideoStream': true,
+                'cacheId': 'upload_abc12345',
+                'modelUsed': 'gemini-3.5-flash-lite',
+                'extractorNote': 'Extracted from uploaded video',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        });
+
+        final appState = AppState(
+          geminiService: GeminiRecipeService(
+            client: mockClient,
+            retryDelay: Duration.zero,
+          ),
+        );
+        await tester.runAsync(() async {
+          await appState.initialize();
+          await appState.setGeminiApiKey('TEST_UPLOAD_KEY');
+          await appState.setBackendUrl('https://mise-ai-recipe-backend.onrender.com');
+        });
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MiseAiRecipeApp(
+            appState: appState,
+            showSplashOnStart: false,
+            enableAmbientAnimations: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final hostContext = tester.element(find.text('Import Your First Recipe'));
+        unawaited(
+          showRecipeImportModal(
+            hostContext,
+            videoPickerOverride: () async => PickedVideoFile(
+              name: 'ig_matcha_reel.mov',
+              bytes: Uint8List.fromList(List<int>.filled(2048, 42)),
+              mimeType: 'video/quicktime',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Switch to Upload Video tab
+        await tester.tap(find.text('Upload Video'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('import_pick_video_button')), findsOneWidget);
+
+        // Pick video file
+        await tester.tap(find.byKey(const Key('import_pick_video_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('ig_matcha_reel.mov'), findsOneWidget);
+        expect(find.text('Extract Recipe from Video'), findsOneWidget);
+
+        // Upload & extract
+        await tester.tap(find.text('Extract Recipe from Video'));
+        await tester.pumpAndSettle();
+
+        expect(capturedUploadUri?.path, '/extract-video-file');
+        expect(capturedContentType, contains('multipart/form-data'));
+        expect(find.text('Instagram Matcha White Choc Cookies'), findsOneWidget);
+
+        // Save recipe and verify sourceUrl uses mise-upload://
+        await tester.tap(find.text('Save Recipe'));
+        await tester.pumpAndSettle();
+
+        expect(appState.recipes, hasLength(1));
+        expect(appState.recipes.first.sourceUrl, 'mise-upload://upload_abc12345');
+        expect(appState.recipes.first.steps.first.effectiveTimers.first.durationSeconds, 660);
+      },
+    );
+
+    testWidgets(
+      'Ask Chip attaches up to 4 screenshots at once and sends all as inlineData parts',
+      (tester) async {
+        tester.view.physicalSize = const Size(430, 932);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        Map<String, dynamic>? capturedRequest;
+        final mockClient = MockClient((request) async {
+          final url = request.url.toString();
+          if (url.contains('/v1beta/models?')) {
+            return http.Response(
+              jsonEncode({
+                'models': [
+                  {
+                    'name': 'models/gemini-3.5-flash-lite',
+                    'supportedGenerationMethods': ['generateContent'],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (url.contains('gemini-3.5-flash-lite:generateContent')) {
+            capturedRequest = jsonDecode(request.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'finishReason': 'STOP',
+                    'content': {
+                      'role': 'model',
+                      'parts': [
+                        {
+                          'text': 'Got all 3 screenshots! I combined the ingredients and steps for you.',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response('not found', 404);
+        });
+
+        final appState = AppState(
+          geminiService: GeminiRecipeService(
+            client: mockClient,
+            retryDelay: Duration.zero,
+          ),
+        );
+        await tester.runAsync(() async {
+          await appState.initialize();
+          await appState.setGeminiApiKey('TEST_MULTI_IMG_KEY');
+        });
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MiseAiRecipeApp(
+            appState: appState,
+            showSplashOnStart: false,
+            enableAmbientAnimations: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final hostContext = tester.element(find.byKey(const Key('peeking_chip_button')));
+        final pngBytes = Uint8List.fromList(_FakeHttpClient.transparentPng);
+        unawaited(
+          showChipAssistantSheet(
+            hostContext,
+            multiPhotoPickerOverride: (_, maxCount) async {
+              expect(maxCount, 4);
+              // Return 5 to verify hard cap at 4 (or return 3 screenshots)
+              return [pngBytes, pngBytes, pngBytes];
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('chip_attach_photo_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('chip_photo_preview_chip')), findsOneWidget);
+        expect(find.text('3/4 photos'), findsOneWidget);
+
+        await tester.enterText(
+          find.byKey(const Key('chip_chat_input')),
+          'Combine these Instagram Reel screenshots into one recipe.',
+        );
+        await tester.tap(find.byKey(const Key('chip_send_button')));
+        await tester.pumpAndSettle();
+
+        expect(capturedRequest, isNotNull);
+        final lastUserTurn =
+            (capturedRequest!['contents'] as List).last as Map<String, dynamic>;
+        final parts = lastUserTurn['parts'] as List;
+        final inlineDataParts =
+            parts.where((p) => p is Map && p['inlineData'] is Map).toList();
+        expect(inlineDataParts, hasLength(3));
+        expect(find.textContaining('Got all 3 screenshots!'), findsOneWidget);
       },
     );
   });

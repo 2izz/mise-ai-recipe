@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import '../models/recipe.dart';
@@ -77,18 +78,43 @@ typedef ChipToolExecutor
     = Future<({Map<String, dynamic> response, String? confirmationPill})>
         Function(String toolName, Map<String, dynamic> args);
 
+class ChipImageAttachment {
+  final String base64Data;
+  final String mimeType;
+
+  const ChipImageAttachment({
+    required this.base64Data,
+    this.mimeType = 'image/jpeg',
+  });
+}
+
 class ChipChatTurn {
   final String role; // 'user' | 'model'
   final String text;
+  final List<ChipImageAttachment> images;
   final String? imageBase64;
   final String? imageMimeType;
 
   const ChipChatTurn({
     required this.role,
     required this.text,
+    this.images = const [],
     this.imageBase64,
     this.imageMimeType,
   });
+
+  List<ChipImageAttachment> get allImages {
+    if (images.isNotEmpty) return images;
+    if (imageBase64 != null && imageBase64!.isNotEmpty) {
+      return [
+        ChipImageAttachment(
+          base64Data: imageBase64!,
+          mimeType: imageMimeType ?? 'image/jpeg',
+        ),
+      ];
+    }
+    return const [];
+  }
 }
 
 class ChipAssistantResult {
@@ -458,6 +484,113 @@ class GeminiRecipeService {
       technicalDetail: backendFailureNote,
       suggestPasteText: true,
     );
+  }
+
+  static const int maxUploadVideoBytes = 50 * 1024 * 1024;
+
+  /// Uploads a local `.mp4` / `.mov` cooking video (up to 50 MB) directly to
+  /// `POST /extract-video-file` on the FastAPI backend so Gemini extracts
+  /// frames every 2 seconds + audio/visual cues and returns a full recipe with
+  /// synced step video clips, gram weights, and timers.
+  Future<RecipeImportResult> importFromVideoFile({
+    required Uint8List videoBytes,
+    required String fileName,
+    required String apiKey,
+    String backendUrl = 'http://localhost:8000',
+    void Function(ImportStage stage)? onStageChanged,
+  }) async {
+    if (videoBytes.isEmpty) {
+      throw const RecipeImportException(
+        'Please choose a video file from your Photos or Files first.',
+        suggestPasteText: false,
+      );
+    }
+    if (videoBytes.length > maxUploadVideoBytes) {
+      throw const RecipeImportException(
+        'Video exceeds the 50 MB limit. Trim the clip or record just the recipe portion.',
+        suggestPasteText: false,
+      );
+    }
+
+    final effectiveKey = resolveApiKey(apiKey);
+    final base = normalizeBackendBaseUrl(backendUrl);
+    if (base.isEmpty) {
+      throw const RecipeImportException(
+        'Configure your Recipe Server URL in Settings before uploading videos.',
+        suggestPasteText: false,
+      );
+    }
+
+    onStageChanged?.call(ImportStage.readingTranscript);
+
+    try {
+      final endpoint = Uri.parse('$base/extract-video-file');
+      final request = http.MultipartRequest('POST', endpoint)
+        ..fields['api_key'] = effectiveKey
+        ..files.add(
+          http.MultipartFile.fromBytes(
+            'file',
+            videoBytes,
+            filename: fileName.trim().isEmpty ? 'uploaded_video.mp4' : fileName.trim(),
+          ),
+        );
+
+      final streamed =
+          await _client.send(request).timeout(const Duration(seconds: 150));
+      final res = await http.Response.fromStream(streamed);
+
+      if (res.statusCode == 200) {
+        onStageChanged?.call(ImportStage.extractingIngredients);
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        final recipeMap =
+            Map<String, dynamic>.from(body['recipe'] as Map<dynamic, dynamic>);
+        final meta = body['metadata'] is Map
+            ? Map<String, dynamic>.from(body['metadata'] as Map)
+            : const <String, dynamic>{};
+
+        onStageChanged?.call(ImportStage.mappingTimestamps);
+        final recipe = Recipe.fromJson(recipeMap);
+        if (recipe.title.trim().isEmpty ||
+            recipe.ingredients.isEmpty ||
+            recipe.steps.isEmpty) {
+          throw const RecipeImportException(
+            "Couldn't detect a complete recipe in that video. Try a clearer recording or Paste Text.",
+            technicalDetail: 'Extracted recipe had missing title, ingredients, or steps.',
+            suggestPasteText: true,
+          );
+        }
+
+        return RecipeImportResult(
+          recipe: recipe,
+          usedLiveGemini: true,
+          usedBackendExtractor: true,
+          modelUsed: meta['modelUsed']?.toString(),
+          statusNote: 'Extracted from uploaded video',
+        );
+      }
+
+      String detail = 'HTTP ${res.statusCode}';
+      try {
+        final err = jsonDecode(res.body) as Map<String, dynamic>;
+        if (err['detail'] != null) detail = err['detail'].toString();
+      } catch (_) {}
+
+      throw RecipeImportException(
+        res.statusCode == 413
+            ? 'Video exceeds the 50 MB server limit. Please trim the clip and try again.'
+            : "Couldn't extract a recipe from that video file.",
+        technicalDetail: detail,
+        suggestPasteText: true,
+      );
+    } on RecipeImportException {
+      rethrow;
+    } catch (e) {
+      throw RecipeImportException(
+        "Couldn't reach the recipe server to process your video. Check your connection or try again.",
+        technicalDetail: '$e',
+        suggestPasteText: true,
+      );
+    }
   }
 
   /// Imports a recipe from raw messy text (notes, blogs, messages).
@@ -1092,20 +1225,29 @@ class GeminiRecipeService {
       ];
 
   /// Sends a multimodal + function-calling turn to "Chip", Mise's kitchen
-  /// assistant. Supports uploaded JPEG/PNG photos (`inlineData`) and a full
-  /// multi-turn Gemini `functionCall` -> `functionResponse` execution loop.
+  /// assistant. Supports up to 4 uploaded JPEG/PNG photos (`inlineData`) and a
+  /// full multi-turn Gemini `functionCall` -> `functionResponse` execution loop.
   Future<ChipAssistantResult> askChipKitchenAssistant({
     required String userMessage,
     required List<ChipChatTurn> history,
     required String apiKey,
     required List<Recipe> savedRecipes,
     Recipe? currentRecipe,
+    List<ChipImageAttachment> images = const [],
     String? imageBase64,
     String imageMimeType = 'image/jpeg',
     ChipToolExecutor? onExecuteTool,
   }) async {
     final effectiveKey = resolveApiKey(apiKey);
     final trimmedMsg = userMessage.trim();
+    final currentImages = <ChipImageAttachment>[
+      ...images,
+      if (images.isEmpty && imageBase64 != null && imageBase64.isNotEmpty)
+        ChipImageAttachment(
+          base64Data: imageBase64,
+          mimeType: imageMimeType,
+        ),
+    ];
 
     if (effectiveKey.isEmpty) {
       return ChipAssistantResult(
@@ -1113,7 +1255,7 @@ class GeminiRecipeService {
           trimmedMsg,
           savedRecipes: savedRecipes,
           currentRecipe: currentRecipe,
-          hasImage: imageBase64 != null && imageBase64.isNotEmpty,
+          hasImage: currentImages.isNotEmpty,
         ),
         usedLiveGemini: false,
       );
@@ -1131,11 +1273,11 @@ class GeminiRecipeService {
         {
           'role': turn.role == 'user' ? 'user' : 'model',
           'parts': <Map<String, dynamic>>[
-            if (turn.imageBase64 != null && turn.imageBase64!.isNotEmpty)
+            for (final img in turn.allImages)
               {
                 'inlineData': {
-                  'mimeType': turn.imageMimeType ?? 'image/jpeg',
-                  'data': turn.imageBase64!,
+                  'mimeType': img.mimeType,
+                  'data': img.base64Data,
                 },
               },
             if (turn.text.trim().isNotEmpty) {'text': turn.text},
@@ -1144,17 +1286,19 @@ class GeminiRecipeService {
       {
         'role': 'user',
         'parts': <Map<String, dynamic>>[
-          if (imageBase64 != null && imageBase64.isNotEmpty)
+          for (final img in currentImages)
             {
               'inlineData': {
-                'mimeType': imageMimeType,
-                'data': imageBase64,
+                'mimeType': img.mimeType,
+                'data': img.base64Data,
               },
             },
           {
             'text': trimmedMsg.isNotEmpty
                 ? trimmedMsg
-                : 'Please take a look at this photo and help me out!',
+                : (currentImages.length > 1
+                    ? 'Please inspect these ${currentImages.length} photos and help me out!'
+                    : 'Please take a look at this photo and help me out!'),
           },
         ],
       },
@@ -1376,7 +1520,7 @@ You are Chip, the warm, playful, super-helpful half-eaten chocolate chip cookie 
 Keep answers concise, practical, and friendly (2-5 short sentences or crisp bullet points). Avoid robotic jargon or excessive emojis.
 
 IMPORTANT CAPABILITIES — YOU HAVE FULL PERMISSION TO ACT DIRECTLY:
-1. **Visual Photo Inspection:** Whenever the user attaches a photo, inspect it closely! Evaluate bakes/cakes/cookies for doneness (crumb, edge browning, glossiness, rise), diagnose dough hydration/texture, identify ingredients in a fridge/counter photo, or turn a photo of ingredients/recipe page into a complete saved recipe using `create_and_save_recipe`.
+1. **Visual Photo Inspection (Single & Multi-Screenshot):** Whenever the user attaches 1 to 4 photos or video screenshots, inspect ALL of them together! Evaluate bakes/cakes/cookies for doneness (crumb, edge browning, glossiness, rise), diagnose dough hydration/texture, identify ingredients in a fridge/counter photo, or combine multiple screenshots from an Instagram Reel / TikTok video into one complete structured recipe and save it directly using `create_and_save_recipe`.
 2. **Direct App Control Tools:** Never say "I can't change settings", "I can't start a timer", or "I can't save recipes". You HAVE direct function-calling tools—USE THEM immediately whenever the user asks:
    - `set_theme_mode` (switch between light, dark, system)
    - `set_default_metric` (toggle Default to Metric (g))
@@ -1387,7 +1531,7 @@ IMPORTANT CAPABILITIES — YOU HAVE FULL PERMISSION TO ACT DIRECTLY:
    - `manage_groceries` (add custom items, add a recipe's ingredients to Groceries, or clear checked items)
    - `start_timer` (start a live countdown timer & background push alert)
    - `navigate_app` (switch tabs or open a recipe detail / Cook Mode)
-3. **How to Use Mise:** Explain video importing, Cover Frame scrubbing (camera button on recipes), Metric (g) scaling, Cook Mode timers + floating PiP, iPhone Home Screen Background Timer Alerts, and Groceries whenever asked.
+3. **How to Use Mise:** Explain Video Link importing, the Upload Video tab (for saved Instagram Reels / screen recordings up to 50 MB), Paste Text, Cover Frame scrubbing (camera button on recipes), Metric (g) scaling, Cook Mode timers + floating PiP, iPhone Home Screen Background Timer Alerts, and Groceries whenever asked.
 
 User's saved recipes (${savedRecipes.length} total):
 $recipeSummaries

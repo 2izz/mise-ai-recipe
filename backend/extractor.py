@@ -1,26 +1,37 @@
-"""Hardened video metadata, subtitle, and cached MP4 extractor powered by yt-dlp.
+"""Hardened video metadata, subtitle, Instagram embed/cookie fallback, and cached
+MP4/MOV extractor powered by yt-dlp + httpx + ffmpeg.
 
-- Extracts title, full description/caption, uploader, thumbnail, chapters, and
-  up to ONE English subtitle/caption track without wildcard 429 storms.
-- Caches compact Safari-compatible MP4 short videos (<25 MB) in a bounded temp
-  directory for both Gemini visual timestamp matching and HTTP Range streaming
-  via `GET /video-stream?url=...`.
-- Clearly detects cloud-IP blocks or empty text and raises VideoBlockedError so
-  the API returns HTTP 422 and never sends blank text to Gemini.
+- Resolves Instagram `/share/` redirect links to canonical `/reel/<shortcode>/`
+  or `/p/<shortcode>/` URLs before calling yt-dlp.
+- Passes optional `INSTAGRAM_COOKIES` Netscape cookie file to yt-dlp for
+  Instagram URLs.
+- Falls back to `https://www.instagram.com/reel/<shortcode>/embed/captioned/`
+  when yt-dlp is blocked by Instagram's cloud IP login wall, extracting direct
+  MP4 URLs and captions so Gemini still receives real video frames & timestamps.
+- Supports direct uploaded `.mp4`/`.mov` files (up to 50 MB) cached under a
+  local `mise-upload://<cache_id>` URI so `/video-stream` and `/video-frame`
+  work identically to URL imports.
+- Extracts timestamped JPEG frames every 2 seconds via ffmpeg for visual recipe
+  extraction even when ingredients appear only inside video frames.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import html
+import json
 import logging
+import os
 import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 import yt_dlp
@@ -28,9 +39,22 @@ import yt_dlp
 logger = logging.getLogger("mise_ai.extractor")
 
 VIDEO_CACHE_DIR = Path(tempfile.gettempdir()) / "mise_ai_video_cache"
-MAX_VIDEO_BYTES = 26 * 1024 * 1024  # 26 MB per short video
-MAX_CACHE_FILES = 12
-MAX_CACHE_TOTAL_BYTES = 160 * 1024 * 1024
+MAX_VIDEO_BYTES = 26 * 1024 * 1024  # 26 MB per downloaded social video
+MAX_UPLOAD_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB per direct user upload
+MAX_CACHE_FILES = 16
+MAX_CACHE_TOTAL_BYTES = 240 * 1024 * 1024
+
+LOCAL_UPLOAD_SCHEME = "mise-upload://"
+ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm")
+
+MOBILE_SAFARI_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+)
+DESKTOP_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 GENERIC_TITLES = {
     "",
@@ -147,6 +171,378 @@ def format_mmss(seconds: float | int) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
+def extract_instagram_shortcode(url: str) -> tuple[str, str] | None:
+    """Extracts `(kind, shortcode)` from an Instagram reel/post URL (including login `?next=` redirects)."""
+    candidates = [url.strip()]
+    parsed = urlparse(url.strip())
+    qs = parse_qs(parsed.query)
+    for key in ("next", "u", "url"):
+        for val in qs.get(key, []):
+            decoded = unquote(val)
+            if decoded:
+                candidates.append(decoded)
+
+    pattern = re.compile(r"/(reel|reels|p|tv)/([A-Za-z0-9_-]{5,})", re.IGNORECASE)
+    for candidate in candidates:
+        m = pattern.search(candidate)
+        if m:
+            raw_kind = m.group(1).lower()
+            shortcode = m.group(2)
+            kind = "reel" if raw_kind in ("reel", "reels") else "p"
+            return kind, shortcode
+    return None
+
+
+def resolve_instagram_share_url(
+    url: str,
+    http_client: httpx.Client | None = None,
+) -> str:
+    """Resolves `instagram.com/share/...` redirects to canonical `/reel/<shortcode>/` or `/p/<shortcode>/`."""
+    clean = url.strip()
+    if detect_platform(clean) != "instagram":
+        return clean
+
+    # Already has a direct shortcode (not a /share/ redirect)
+    if "/share/" not in clean.lower():
+        direct = extract_instagram_shortcode(clean)
+        if direct:
+            kind, shortcode = direct
+            return f"https://www.instagram.com/{kind}/{shortcode}/"
+        return clean
+
+    headers = {
+        "User-Agent": MOBILE_SAFARI_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(follow_redirects=True, timeout=12.0)
+    try:
+        resp = client.get(clean, headers=headers, follow_redirects=True)
+        final_url = str(resp.url)
+
+        found = extract_instagram_shortcode(final_url)
+        if found:
+            kind, shortcode = found
+            return f"https://www.instagram.com/{kind}/{shortcode}/"
+
+        # Check redirect history in case final URL dropped the shortcode
+        for hist in reversed(resp.history):
+            loc = hist.headers.get("location") or str(hist.url)
+            found = extract_instagram_shortcode(loc)
+            if found:
+                kind, shortcode = found
+                return f"https://www.instagram.com/{kind}/{shortcode}/"
+
+        # Inspect HTML meta/canonical links if Instagram served an interstitial page
+        body = resp.text or ""
+        for pat in (
+            r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)["\']',
+            r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)["\']',
+            r'https://www\.instagram\.com/(?:reel|reels|p)/[A-Za-z0-9_-]{5,}/?',
+        ):
+            m = re.search(pat, body, re.IGNORECASE)
+            if m:
+                candidate = m.group(1) if m.lastindex else m.group(0)
+                found = extract_instagram_shortcode(html.unescape(candidate))
+                if found:
+                    kind, shortcode = found
+                    return f"https://www.instagram.com/{kind}/{shortcode}/"
+
+        if final_url.startswith("http") and "/accounts/login" not in final_url.lower():
+            return final_url
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to resolve Instagram share redirect for %s: %s", clean, exc)
+    finally:
+        if owns_client:
+            client.close()
+
+    return clean
+
+
+def get_instagram_cookiefile_path(cache_dir: Path | None = None) -> Path | None:
+    """Writes `INSTAGRAM_COOKIES` env var (Netscape format) to a temp cookies.txt for yt-dlp."""
+    raw = os.environ.get("INSTAGRAM_COOKIES", "").strip()
+    if not raw:
+        return None
+
+    # Support single-line env vars where newlines were escaped as literal `\n`
+    if "\n" not in raw and "\\n" in raw:
+        raw = raw.replace("\\n", "\n")
+
+    if not raw.startswith("# Netscape HTTP Cookie File"):
+        raw = "# Netscape HTTP Cookie File\n" + raw
+    if not raw.endswith("\n"):
+        raw += "\n"
+
+    target_dir = cache_dir or VIDEO_CACHE_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cookie_path = target_dir / "instagram_cookies.txt"
+    try:
+        cookie_path.write_text(raw, encoding="utf-8")
+        return cookie_path
+    except OSError as exc:
+        logger.warning("Could not write temporary Instagram cookies file: %s", exc)
+        return None
+
+
+def _decode_json_string_literal(raw_inner: str) -> str:
+    """Safely decodes a JSON-escaped string body (handling \\uXXXX and \\/)."""
+    try:
+        decoded = json.loads(f'"{raw_inner}"')
+        if isinstance(decoded, str):
+            return html.unescape(decoded)
+    except Exception:  # noqa: BLE001
+        pass
+    return html.unescape(raw_inner.replace("\\/", "/").replace("\\u0026", "&"))
+
+
+def _strip_html_tags(raw_html: str) -> str:
+    no_scripts = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    with_breaks = re.sub(r"<br\s*/?>", "\n", no_scripts, flags=re.IGNORECASE)
+    stripped = re.sub(r"<[^>]+>", " ", with_breaks)
+    unescaped = html.unescape(stripped)
+    lines = [re.sub(r"\s+", " ", line).strip() for line in unescaped.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
+
+
+def parse_instagram_embed_html(html_text: str) -> dict[str, Any]:
+    """Parses direct `.mp4` `video_url`, caption, creator, and thumbnail from Instagram embed HTML."""
+    video_url: str | None = None
+    caption = ""
+    creator = ""
+    thumbnail_url: str | None = None
+
+    # 1. Direct MP4 video URL (embedded JSON or HTML5 video tag)
+    video_patterns = (
+        r'"video_url"\s*:\s*"((?:[^"\\]|\\.)+)"',
+        r'<video[^>]+src=["\']([^"\']+)["\']',
+        r'<source[^>]+src=["\']([^"\']+)["\']',
+        r'(https?:(?:\\/|/){2}[^\s"\'<>\\]+\.mp4[^\s"\'<>\\]*)',
+    )
+    for pat in video_patterns:
+        m = re.search(pat, html_text, re.IGNORECASE)
+        if m:
+            candidate = _decode_json_string_literal(m.group(1)).strip()
+            if candidate.startswith("http"):
+                video_url = candidate
+                break
+
+    # 2. Caption text (embedded JSON first, then Caption DOM container, then og:description)
+    json_caption_patterns = (
+        r'"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"',
+        r'"caption"\s*:\s*\{[^{}]*"text"\s*:\s*"((?:[^"\\]|\\.)*)"',
+    )
+    for pat in json_caption_patterns:
+        m = re.search(pat, html_text, re.DOTALL)
+        if m:
+            decoded = _decode_json_string_literal(m.group(1)).strip()
+            if decoded:
+                caption = decoded
+                break
+
+    if not caption:
+        cap_div = re.search(
+            r'<div[^>]*class=["\'][^"\']*\bCaption\b[^"\']*["\'][^>]*>(.*?)</div>',
+            html_text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if cap_div:
+            raw_inner = cap_div.group(1)
+            # Remove embedded username header & comment prompt inside embed Caption div
+            raw_inner = re.sub(
+                r'<a[^>]*class=["\'][^"\']*CaptionUsername[^"\']*["\'][^>]*>.*?</a>',
+                "",
+                raw_inner,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            raw_inner = re.sub(
+                r'<div[^>]*class=["\'][^"\']*CaptionComments[^"\']*["\'][^>]*>.*?</div>',
+                "",
+                raw_inner,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            cleaned = _strip_html_tags(raw_inner)
+            if cleaned:
+                caption = cleaned
+
+    if not caption:
+        og_desc = re.search(
+            r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+            html_text,
+            re.IGNORECASE,
+        )
+        if og_desc:
+            caption = html.unescape(og_desc.group(1)).strip()
+
+    # 3. Creator handle
+    creator_patterns = (
+        r'"owner"\s*:\s*\{[^{}]*"username"\s*:\s*"([A-Za-z0-9._]+)"',
+        r'class=["\'][^"\']*UsernameText[^"\']*["\'][^>]*>([^<]+)<',
+        r'class=["\'][^"\']*CaptionUsername[^"\']*["\'][^>]*>([^<]+)<',
+    )
+    for pat in creator_patterns:
+        m = re.search(pat, html_text, re.IGNORECASE)
+        if m:
+            raw_user = html.unescape(m.group(1)).strip().lstrip("@")
+            if raw_user:
+                creator = f"@{raw_user}"
+                break
+
+    # 4. Thumbnail URL
+    thumb_patterns = (
+        r'"display_url"\s*:\s*"((?:[^"\\]|\\.)+)"',
+        r'<img[^>]*class=["\'][^"\']*EmbeddedMediaImage[^"\']*["\'][^>]+src=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+    )
+    for pat in thumb_patterns:
+        m = re.search(pat, html_text, re.IGNORECASE)
+        if m:
+            candidate = _decode_json_string_literal(m.group(1)).strip()
+            if candidate.startswith("http"):
+                thumbnail_url = candidate
+                break
+
+    title = ""
+    if caption:
+        first_line = caption.splitlines()[0].strip()
+        if first_line:
+            title = first_line[:90]
+
+    return {
+        "video_url": video_url,
+        "caption": caption,
+        "creator": creator,
+        "thumbnail_url": thumbnail_url,
+        "title": title,
+    }
+
+
+def _download_direct_mp4_to_cache(
+    mp4_url: str,
+    cache_key: str,
+    cache_dir: Path,
+    http_client: httpx.Client,
+    *,
+    referer: str = "https://www.instagram.com/",
+) -> Path | None:
+    """Streams a direct `.mp4` URL into the temp cache directory."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = cache_dir / f"{cache_key}.mp4"
+    tmp_target = cache_dir / f"{cache_key}.mp4.part"
+
+    headers = {
+        "User-Agent": DESKTOP_BROWSER_UA,
+        "Accept": "*/*",
+        "Referer": referer,
+    }
+    total = 0
+    try:
+        with http_client.stream("GET", mp4_url, headers=headers, follow_redirects=True, timeout=30.0) as resp:
+            if resp.status_code != 200:
+                return None
+            with tmp_target.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=131072):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_VIDEO_BYTES:
+                        tmp_target.unlink(missing_ok=True)
+                        return None
+                    fh.write(chunk)
+        if total < 256:
+            tmp_target.unlink(missing_ok=True)
+            return None
+        tmp_target.replace(target)
+        _prune_video_cache(cache_dir)
+        return target
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Direct Instagram MP4 download failed: %s", exc)
+        tmp_target.unlink(missing_ok=True)
+        return None
+
+
+def extract_instagram_embed_fallback(
+    url: str,
+    *,
+    cache_dir: Path | None = None,
+    http_client: httpx.Client | None = None,
+    download_video: bool = True,
+) -> ExtractedVideoData | None:
+    """Fallback parser fetching `instagram.com/reel/<shortcode>/embed/captioned/`."""
+    found = extract_instagram_shortcode(url)
+    if not found:
+        return None
+
+    kind, shortcode = found
+    canonical_url = f"https://www.instagram.com/{kind}/{shortcode}/"
+    embed_urls = [
+        f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
+    ]
+    if kind != "reel":
+        embed_urls.insert(0, f"https://www.instagram.com/{kind}/{shortcode}/embed/captioned/")
+    else:
+        embed_urls.append(f"https://www.instagram.com/p/{shortcode}/embed/captioned/")
+
+    headers = {
+        "User-Agent": DESKTOP_BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.instagram.com/",
+        "Sec-Fetch-Dest": "iframe",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin",
+    }
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(follow_redirects=True, timeout=15.0)
+    target_dir = cache_dir or VIDEO_CACHE_DIR
+
+    try:
+        parsed_best: dict[str, Any] | None = None
+        for embed_url in embed_urls:
+            try:
+                resp = client.get(embed_url, headers=headers, follow_redirects=True)
+                if resp.status_code != 200 or not resp.text:
+                    continue
+                parsed = parse_instagram_embed_html(resp.text)
+                if parsed.get("video_url") or parsed.get("caption"):
+                    parsed_best = parsed
+                    if parsed.get("video_url"):
+                        break
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Instagram embed fetch failed (%s): %s", embed_url, exc)
+
+        if not parsed_best:
+            return None
+
+        result = ExtractedVideoData(
+            url=canonical_url,
+            platform="instagram",
+            title=str(parsed_best.get("title") or "").strip(),
+            creator=str(parsed_best.get("creator") or "@reels.cook").strip(),
+            description=str(parsed_best.get("caption") or "").strip(),
+            thumbnail_url=parsed_best.get("thumbnail_url"),
+            warnings=["Fetched via Instagram embed fallback."],
+        )
+
+        mp4_url = parsed_best.get("video_url")
+        if download_video and isinstance(mp4_url, str) and mp4_url.startswith("http"):
+            cache_key = _cache_key_for_url(canonical_url)
+            cached = _download_direct_mp4_to_cache(mp4_url, cache_key, target_dir, client)
+            if cached is not None:
+                result.video_file_path = cached
+                result.duration_seconds = probe_video_duration_seconds(cached)
+
+        if result.video_file_path is not None or result.has_usable_text():
+            return result
+        return None
+    finally:
+        if owns_client:
+            client.close()
+
+
 def _parse_vtt_timestamp(ts: str) -> int:
     cleaned = ts.strip().replace(",", ".")
     parts = cleaned.split(":")
@@ -250,12 +646,25 @@ def _cache_key_for_url(url: str) -> str:
     return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:24]
 
 
+def _extract_local_upload_id(url_or_id: str) -> str | None:
+    raw = url_or_id.strip()
+    if raw.startswith(LOCAL_UPLOAD_SCHEME):
+        candidate = raw[len(LOCAL_UPLOAD_SCHEME) :].strip().strip("/")
+    elif raw.startswith("upload_"):
+        candidate = raw
+    else:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", candidate):
+        return candidate
+    return None
+
+
 def _prune_video_cache(cache_dir: Path) -> None:
-    """Evicts oldest cached MP4 files if the cache exceeds size or file count limits."""
+    """Evicts oldest cached video files if the cache exceeds size or file count limits."""
     if not cache_dir.exists():
         return
     files = sorted(
-        [p for p in cache_dir.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".m4v", ".webm")],
+        [p for p in cache_dir.iterdir() if p.is_file() and p.suffix.lower() in ALLOWED_VIDEO_EXTENSIONS],
         key=lambda p: p.stat().st_mtime,
     )
     total_size = sum(p.stat().st_size for p in files)
@@ -268,11 +677,45 @@ def _prune_video_cache(cache_dir: Path) -> None:
             pass
 
 
-def get_cached_video_path(url: str, cache_dir: Path | None = None) -> Path | None:
-    """Returns existing cached MP4 path for [url] if present and non-empty."""
+def save_uploaded_video_to_cache(
+    data: bytes,
+    filename: str = "upload.mp4",
+    cache_dir: Path | None = None,
+) -> tuple[str, Path]:
+    """Saves an uploaded `.mp4`/`.mov` file (up to 50 MB) into the temp cache with a local ID."""
+    if not data:
+        raise ValueError("Uploaded video file is empty.")
+    if len(data) > MAX_UPLOAD_VIDEO_BYTES:
+        raise ValueError("Video exceeds the 50 MB upload limit.")
+
+    ext = Path(filename or "upload.mp4").suffix.lower()
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        ext = ".mp4"
+
     target_dir = cache_dir or VIDEO_CACHE_DIR
-    key = _cache_key_for_url(url)
-    for ext in (".mp4", ".webm", ".m4v"):
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    cache_id = f"upload_{uuid.uuid4().hex[:16]}"
+    target_path = target_dir / f"{cache_id}{ext}"
+    target_path.write_bytes(data)
+    _prune_video_cache(target_dir)
+    return cache_id, target_path
+
+
+def get_cached_video_path(url_or_id: str, cache_dir: Path | None = None) -> Path | None:
+    """Returns existing cached video path for a URL or `mise-upload://<cache_id>` if present."""
+    target_dir = cache_dir or VIDEO_CACHE_DIR
+
+    upload_id = _extract_local_upload_id(url_or_id)
+    if upload_id is not None:
+        for ext in ALLOWED_VIDEO_EXTENSIONS:
+            candidate = target_dir / f"{upload_id}{ext}"
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        return None
+
+    key = _cache_key_for_url(url_or_id)
+    for ext in ALLOWED_VIDEO_EXTENSIONS:
         candidate = target_dir / f"{key}{ext}"
         if candidate.is_file() and candidate.stat().st_size > 0:
             return candidate
@@ -281,14 +724,23 @@ def get_cached_video_path(url: str, cache_dir: Path | None = None) -> Path | Non
 
 def download_video_to_cache(url: str, cache_dir: Path | None = None) -> Path:
     """Downloads a compact Safari-compatible MP4 for [url] into the temp cache."""
-    clean_url = url.strip()
+    raw_url = url.strip()
     target_dir = cache_dir or VIDEO_CACHE_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
 
+    existing = get_cached_video_path(raw_url, target_dir)
+    if existing is not None:
+        return existing
+
+    if _extract_local_upload_id(raw_url) is not None:
+        raise VideoBlockedError("Uploaded video is no longer in server cache. Please re-upload the video.")
+
+    clean_url = resolve_instagram_share_url(raw_url)
     existing = get_cached_video_path(clean_url, target_dir)
     if existing is not None:
         return existing
 
+    platform = detect_platform(clean_url)
     key = _cache_key_for_url(clean_url)
     out_template = str(target_dir / f"{key}.%(ext)s")
 
@@ -310,17 +762,39 @@ def download_video_to_cache(url: str, cache_dir: Path | None = None) -> Path:
         "retries": 2,
     }
 
+    if platform == "instagram":
+        cookie_path = get_instagram_cookiefile_path(target_dir)
+        if cookie_path is not None:
+            dl_opts["cookiefile"] = str(cookie_path)
+
     try:
         with yt_dlp.YoutubeDL(dl_opts) as ydl:
             ydl.download([clean_url])
     except yt_dlp.utils.DownloadError as exc:
-        plat_name = platform_display_name(detect_platform(clean_url))
+        if platform == "instagram":
+            embed_data = extract_instagram_embed_fallback(
+                clean_url,
+                cache_dir=target_dir,
+                download_video=True,
+            )
+            if embed_data is not None and embed_data.video_file_path is not None:
+                return embed_data.video_file_path
+
+        plat_name = platform_display_name(platform)
         raise VideoBlockedError(
             f"{plat_name} could not be downloaded for streaming ({str(exc)[:160]})."
         ) from exc
 
     downloaded = get_cached_video_path(clean_url, target_dir)
     if downloaded is None:
+        if platform == "instagram":
+            embed_data = extract_instagram_embed_fallback(
+                clean_url,
+                cache_dir=target_dir,
+                download_video=True,
+            )
+            if embed_data is not None and embed_data.video_file_path is not None:
+                return embed_data.video_file_path
         raise VideoBlockedError("Video download exceeded size limit or produced no playable MP4.")
 
     _prune_video_cache(target_dir)
@@ -330,14 +804,16 @@ def download_video_to_cache(url: str, cache_dir: Path | None = None) -> Path:
 def extract_video_data(url: str, download_video: bool = True) -> ExtractedVideoData:
     """Fetches video metadata, up to ONE English caption track, and cached short MP4.
 
-    - Metadata + caption fetch runs first (fast, non-fatal if caption 429s).
-    - Short video download to temp cache runs best-effort for Gemini visual
-      timestamp matching and `/video-stream` playback (skipped gracefully if >25MB
-      or duration > 5 minutes).
-    - Raises VideoBlockedError (HTTP 422) if the platform blocks access or yields
-      zero usable text AND no cached video.
+    - For Instagram `/share/...` links, resolves HTTP redirects to canonical
+      `/reel/<shortcode>/` or `/p/<shortcode>/` before calling yt-dlp.
+    - Passes optional `INSTAGRAM_COOKIES` Netscape cookiefile to yt-dlp.
+    - If yt-dlp is blocked on Instagram, falls back to the captioned embed
+      endpoint to capture direct `.mp4` video + caption.
+    - Raises VideoBlockedError (HTTP 422) if the platform blocks access and
+      yields zero usable text AND no cached video.
     """
-    clean_url = url.strip()
+    raw_url = url.strip()
+    clean_url = resolve_instagram_share_url(raw_url)
     platform = detect_platform(clean_url)
     plat_name = platform_display_name(platform)
     result = ExtractedVideoData(url=clean_url, platform=platform)
@@ -352,22 +828,46 @@ def extract_video_data(url: str, download_video: bool = True) -> ExtractedVideoD
         "retries": 2,
         "ignoreerrors": False,
     }
+    if platform == "instagram":
+        cookie_path = get_instagram_cookiefile_path()
+        if cookie_path is not None:
+            meta_opts["cookiefile"] = str(cookie_path)
 
+    info: Any = None
+    ytdlp_error: Exception | None = None
     try:
         with yt_dlp.YoutubeDL(meta_opts) as ydl:
             info = ydl.extract_info(clean_url, download=False)
     except yt_dlp.utils.DownloadError as exc:
-        err_lower = str(exc).lower()
+        ytdlp_error = exc
+
+    # Instagram cloud-IP fallback: try /embed/captioned/ before giving up
+    if (ytdlp_error is not None or not isinstance(info, dict)) and platform == "instagram":
+        embed_data = extract_instagram_embed_fallback(
+            clean_url,
+            download_video=download_video,
+        )
+        if embed_data is not None and (embed_data.video_file_path is not None or embed_data.has_usable_text()):
+            return embed_data
+
+    if ytdlp_error is not None:
+        err_lower = str(ytdlp_error).lower()
         if any(pat in err_lower for pat in BLOCK_ERROR_PATTERNS):
+            if platform == "instagram":
+                raise VideoBlockedError(
+                    "Instagram blocked server access from the cloud IP (login wall). "
+                    "Switch to the Upload Video tab to pick a screen recording or saved Reel, "
+                    "or paste the caption into Paste Text."
+                ) from ytdlp_error
             raise VideoBlockedError(
                 f"{plat_name} blocked server access from the cloud IP (or requires login). "
                 "Please copy the video caption/description and paste it into the Text Import tab instead."
-            ) from exc
+            ) from ytdlp_error
         raise VideoBlockedError(
             f"Could not extract video details from {plat_name}. "
             "Please copy the video caption/description and paste it into the Text Import tab instead. "
-            f"(Details: {str(exc)[:180]})"
-        ) from exc
+            f"(Details: {str(ytdlp_error)[:180]})"
+        ) from ytdlp_error
 
     if not isinstance(info, dict):
         raise VideoBlockedError(
@@ -420,11 +920,18 @@ def extract_video_data(url: str, download_video: bool = True) -> ExtractedVideoD
     if download_video and (result.duration_seconds == 0 or result.duration_seconds <= 360):
         try:
             result.video_file_path = download_video_to_cache(clean_url)
+            if result.duration_seconds == 0 and result.video_file_path is not None:
+                result.duration_seconds = probe_video_duration_seconds(result.video_file_path)
         except Exception as exc:  # noqa: BLE001
             logger.info("Short video cache download skipped: %s", exc)
             result.warnings.append(f"Video stream cache skipped ({str(exc)[:100]}).")
 
     if not result.has_usable_text() and result.video_file_path is None:
+        if platform == "instagram":
+            raise VideoBlockedError(
+                "Instagram blocked server access or returned zero readable text. "
+                "Try the Upload Video tab with a saved Reel / screen recording, or paste the caption into Paste Text."
+            )
         raise VideoBlockedError(
             f"{plat_name} blocked server access or returned zero readable caption/subtitle text. "
             "Please copy the video caption or ingredients and paste them into the Text Import tab instead."
@@ -449,6 +956,33 @@ def resolve_ffmpeg_exe() -> str | None:
     return None
 
 
+def probe_video_duration_seconds(video_path: Path) -> int:
+    """Probes video duration in whole seconds via ffmpeg stderr output."""
+    if not video_path.exists():
+        return 0
+    ffmpeg_exe = resolve_ffmpeg_exe()
+    if not ffmpeg_exe:
+        return 0
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", str(video_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+        stderr_text = proc.stderr.decode("utf-8", errors="ignore")
+        m = re.search(r"Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)", stderr_text)
+        if m:
+            hrs = int(m.group(1))
+            mins = int(m.group(2))
+            secs = float(m.group(3))
+            return max(1, int(round(hrs * 3600 + mins * 60 + secs)))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Duration probe failed for %s: %s", video_path, exc)
+    return 0
+
+
 def encode_jpeg_data_url(jpeg_bytes: bytes) -> str:
     """Encodes raw JPEG bytes as an inline base64 data URL."""
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
@@ -460,7 +994,7 @@ def extract_video_frame_jpeg(
     timestamp_seconds: float,
     max_width: int = 840,
 ) -> bytes:
-    """Extracts a crisp single JPEG frame from a cached MP4 at `timestamp_seconds`."""
+    """Extracts a crisp single JPEG frame from a cached video at `timestamp_seconds`."""
     if not video_path.exists() or video_path.stat().st_size == 0:
         raise FileNotFoundError(f"Cached video not found: {video_path}")
 
@@ -512,3 +1046,75 @@ def extract_video_frame_jpeg(
         last_err = proc.stderr.decode("utf-8", errors="ignore").strip()[:220]
 
     raise RuntimeError(f"Could not extract frame at {target:.2f}s ({last_err or 'empty output'})")
+
+
+def extract_timestamped_frames_jpeg(
+    video_path: Path,
+    *,
+    interval_seconds: float = 2.0,
+    max_frames: int = 28,
+    max_width: int = 512,
+) -> list[tuple[int, bytes]]:
+    """Extracts timestamped JPEG frames every ~2 seconds for visual OCR & timestamp alignment.
+
+    Returns a list of `(timestamp_seconds, jpeg_bytes)` pairs. Automatically
+    widens the interval for videos longer than `interval_seconds * max_frames`
+    so the entire video stays within `max_frames`.
+    """
+    if not video_path.exists() or video_path.stat().st_size == 0:
+        return []
+
+    ffmpeg_exe = resolve_ffmpeg_exe()
+    if not ffmpeg_exe:
+        return []
+
+    duration = probe_video_duration_seconds(video_path)
+    step = max(1.0, float(interval_seconds))
+    if duration > 0 and duration / step > max_frames:
+        step = max(step, duration / float(max_frames))
+
+    fps_expr = f"1/{step:.3f}"
+    frames: list[tuple[int, bytes]] = []
+
+    with tempfile.TemporaryDirectory(prefix="mise_frames_") as tmp_dir:
+        out_pattern = str(Path(tmp_dir) / "frame_%04d.jpg")
+        cmd = [
+            ffmpeg_exe,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-vf",
+            f"fps={fps_expr},scale='min({max_width},iw)':-2",
+            "-frames:v",
+            str(max_frames),
+            "-q:v",
+            "5",
+            out_pattern,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=35,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Timestamped frame extraction failed: %s", exc)
+            return []
+
+        jpg_files = sorted(Path(tmp_dir).glob("frame_*.jpg"))
+        for idx, jpg_path in enumerate(jpg_files):
+            try:
+                raw = jpg_path.read_bytes()
+                if len(raw) > 256 and raw[:2] == b"\xff\xd8":
+                    ts_sec = int(round(idx * step))
+                    frames.append((ts_sec, raw))
+            except OSError:
+                continue
+
+    return frames

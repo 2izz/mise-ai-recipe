@@ -16,12 +16,18 @@ from fastapi.testclient import TestClient
 
 import main as backend_main
 from extractor import (
+    LOCAL_UPLOAD_SCHEME,
     ExtractedVideoData,
     VideoBlockedError,
     detect_platform,
+    extract_instagram_embed_fallback,
+    extract_timestamped_frames_jpeg,
     extract_video_frame_jpeg,
+    get_instagram_cookiefile_path,
+    parse_instagram_embed_html,
     parse_subtitles_to_timestamped_lines,
     resolve_ffmpeg_exe,
+    resolve_instagram_share_url,
 )
 from gemini_client import (
     clear_model_cache,
@@ -686,3 +692,214 @@ async def test_scheduled_timer_fires_background_web_push(tmp_path: Path) -> None
     assert len(delivered) == 1
     assert delivered[0]["title"] == "Mise Timer Done!"
     assert delivered[0]["body"] == "Brown Butter is ready!"
+
+
+def test_resolve_instagram_share_url_and_cookies_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/share/reel/ABC" in url:
+            assert "Mobile" in request.headers.get("user-agent", "")
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.instagram.com/reel/C8xYz9AbCdE/?igsh=123"},
+            )
+        if "/share/loginwall" in url:
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://www.instagram.com/accounts/login/?next=%2Fp%2FD9kLmNoPqR%2F"
+                },
+            )
+        return httpx.Response(200, text="<html></html>")
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport, follow_redirects=True) as client:
+        resolved = resolve_instagram_share_url(
+            "https://www.instagram.com/share/reel/ABC",
+            http_client=client,
+        )
+        assert resolved == "https://www.instagram.com/reel/C8xYz9AbCdE/"
+
+        resolved_login = resolve_instagram_share_url(
+            "https://www.instagram.com/share/loginwall",
+            http_client=client,
+        )
+        assert resolved_login == "https://www.instagram.com/p/D9kLmNoPqR/"
+
+    # INSTAGRAM_COOKIES env var -> temporary Netscape cookies.txt
+    monkeypatch.setenv(
+        "INSTAGRAM_COOKIES",
+        ".instagram.com\tTRUE\t/\tTRUE\t1893456000\tsessionid\tTEST_SESSION",
+    )
+    cookie_path = get_instagram_cookiefile_path(cache_dir=tmp_path)
+    assert cookie_path is not None
+    assert cookie_path.is_file()
+    cookie_text = cookie_path.read_text(encoding="utf-8")
+    assert cookie_text.startswith("# Netscape HTTP Cookie File")
+    assert "sessionid\tTEST_SESSION" in cookie_text
+
+
+def test_instagram_embed_fallback_extracts_mp4_and_caption(tmp_path: Path) -> None:
+    real_mp4 = _create_tiny_test_mp4(tmp_path / "reel_source.mp4")
+    mp4_bytes = real_mp4.read_bytes()
+
+    embed_html = r"""
+    <html>
+      <body>
+        <span class="UsernameText">bakesbyclaire</span>
+        <div class="Caption">
+          <a class="CaptionUsername">bakesbyclaire</a>
+          Matcha White Chocolate Cookies — 180g flour, 115g butter, bake 10-12 min!
+        </div>
+        <script>
+          window.__data = {
+            "video_url": "https:\/\/scontent.cdninstagram.com\/v\/cookies_reel.mp4?oh=123\u0026oe=456",
+            "display_url": "https:\/\/scontent.cdninstagram.com\/v\/thumb.jpg"
+          };
+        </script>
+      </body>
+    </html>
+    """
+
+    parsed = parse_instagram_embed_html(embed_html)
+    assert parsed["video_url"] == "https://scontent.cdninstagram.com/v/cookies_reel.mp4?oh=123&oe=456"
+    assert "Matcha White Chocolate Cookies" in parsed["caption"]
+    assert parsed["creator"] == "@bakesbyclaire"
+    assert parsed["thumbnail_url"] == "https://scontent.cdninstagram.com/v/thumb.jpg"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/embed/captioned/" in url:
+            return httpx.Response(200, text=embed_html)
+        if "cookies_reel.mp4" in url:
+            return httpx.Response(200, content=mp4_bytes, headers={"content-type": "video/mp4"})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    cache_dir = tmp_path / "cache"
+    with httpx.Client(transport=transport, follow_redirects=True) as client:
+        extracted = extract_instagram_embed_fallback(
+            "https://www.instagram.com/reel/C8xYz9AbCdE/",
+            cache_dir=cache_dir,
+            http_client=client,
+            download_video=True,
+        )
+
+    assert extracted is not None
+    assert extracted.platform == "instagram"
+    assert extracted.creator == "@bakesbyclaire"
+    assert extracted.video_file_path is not None
+    assert extracted.video_file_path.is_file()
+    assert extracted.video_file_path.stat().st_size == len(mp4_bytes)
+    assert extracted.duration_seconds >= 2
+
+
+def test_extract_video_file_upload_and_streaming_frames(tmp_path: Path) -> None:
+    real_mp4 = _create_tiny_test_mp4(tmp_path / "screen_recording.mp4")
+    mp4_bytes = real_mp4.read_bytes()
+
+    # Verify 2-second timestamped frame extraction works on real MP4
+    frames = extract_timestamped_frames_jpeg(real_mp4, interval_seconds=2.0)
+    assert len(frames) >= 1
+    assert frames[0][0] == 0
+    assert frames[0][1][:2] == b"\xff\xd8"
+
+    async def fake_gemini(
+        video: ExtractedVideoData,
+        api_key: str,
+        *,
+        include_timestamped_frames: bool = False,
+    ) -> tuple[dict[str, Any], str]:
+        assert include_timestamped_frames is True
+        assert video.video_file_path is not None
+        assert video.url.startswith(LOCAL_UPLOAD_SCHEME)
+        return (
+            {
+                "id": "rec_upload_1",
+                "title": "Uploaded Reel Cookies",
+                "subtitle": "Extracted directly from screen recording",
+                "coverImageUrl": "data:image/jpeg;base64,/9j/4AAQ",
+                "accentGradientColors": [0xFF9C6644, 0xFF4A2511],
+                "coverEmoji": "🍪",
+                "sourceType": "webVideo",
+                "sourceUrl": video.url,
+                "sourceCreator": "Uploaded Video",
+                "prepMinutes": 10,
+                "cookMinutes": 11,
+                "difficulty": "easy",
+                "servings": 6,
+                "servingUnit": "cookies",
+                "categories": ["Baking"],
+                "ingredients": [
+                    {
+                        "id": "ing_1",
+                        "name": "All-purpose flour",
+                        "quantity": 1.5,
+                        "unit": "cups",
+                        "grams": 180,
+                        "aisle": "Baking",
+                        "substitutions": [],
+                    }
+                ],
+                "steps": [
+                    {
+                        "id": "step_1",
+                        "stepNumber": 1,
+                        "title": "Bake",
+                        "instruction": "Bake at 185°C (365°F) for 10-12 minutes.",
+                        "timestamp": {
+                            "startSeconds": 0,
+                            "endSeconds": 3,
+                            "caption": "Baking cookies",
+                            "visualCue": "Golden edges",
+                        },
+                        "timerSeconds": 660,
+                        "timers": [
+                            {"id": "t0", "label": "Bake", "durationSeconds": 660}
+                        ],
+                    }
+                ],
+                "personalNotes": "",
+                "rating": None,
+                "cookLogs": [],
+                "createdAt": "2026-12-23T00:00:00Z",
+                "isFavorite": False,
+            },
+            "gemini-3.5-flash-lite",
+        )
+
+    with patch.object(backend_main, "extract_recipe_with_gemini", side_effect=fake_gemini):
+        client = TestClient(backend_main.app)
+        res = client.post(
+            "/extract-video-file",
+            files={"file": ("reel_bake.mp4", mp4_bytes, "video/mp4")},
+            data={"api_key": "TEST_KEY"},
+        )
+
+        assert res.status_code == 200
+        body = res.json()
+        assert body["recipe"]["title"] == "Uploaded Reel Cookies"
+        cache_id = body["metadata"]["cacheId"]
+        assert cache_id and cache_id.startswith("upload_")
+        source_url = body["recipe"]["sourceUrl"]
+        assert source_url == f"{LOCAL_UPLOAD_SCHEME}{cache_id}"
+
+        # /video-stream works identically with HTTP 206 Range for uploaded cache ID
+        stream_res = client.get(
+            "/video-stream",
+            params={"url": source_url},
+            headers={"Range": "bytes=0-15"},
+        )
+        assert stream_res.status_code == 206
+        assert len(stream_res.content) == 16
+
+        # /video-frame works identically for uploaded cache ID
+        frame_res = client.get(
+            "/video-frame",
+            params={"url": source_url, "t": 1.0, "format": "data_url"},
+        )
+        assert frame_res.status_code == 200
+        assert frame_res.json()["dataUrl"].startswith("data:image/jpeg;base64,")

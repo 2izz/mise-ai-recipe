@@ -61,7 +61,9 @@ class _ThumbnailPickerSheetState extends State<_ThumbnailPickerSheet> {
 
   bool get _hasSourceVideo {
     final url = widget.recipe.sourceUrl?.trim();
-    return url != null && url.isNotEmpty && url.startsWith('http');
+    return url != null &&
+        url.isNotEmpty &&
+        (url.startsWith('http') || url.startsWith('mise-upload://'));
   }
 
   double get _finishedDishSeconds {

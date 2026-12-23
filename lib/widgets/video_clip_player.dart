@@ -76,7 +76,8 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
     final sourceUrl = widget.recipe.sourceUrl?.trim();
     if (sourceUrl == null ||
         sourceUrl.isEmpty ||
-        !sourceUrl.startsWith('http')) {
+        !(sourceUrl.startsWith('http') ||
+            sourceUrl.startsWith('mise-upload://'))) {
       return null;
     }
     final scope = context.dependOnInheritedWidgetOfExactType<AppStateScope>();
@@ -250,7 +251,8 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
                     ),
                   ),
                   const SizedBox(width: 6),
-                  if (widget.recipe.sourceUrl != null)
+                  if (widget.recipe.sourceUrl != null &&
+                      widget.recipe.sourceUrl!.startsWith('http'))
                     InkWell(
                       onTap: _openOriginalAtTimestamp,
                       borderRadius: BorderRadius.circular(999),

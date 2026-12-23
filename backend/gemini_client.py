@@ -18,6 +18,7 @@ import httpx
 from extractor import (
     ExtractedVideoData,
     encode_jpeg_data_url,
+    extract_timestamped_frames_jpeg,
     extract_video_frame_jpeg,
     format_mmss,
 )
@@ -289,22 +290,32 @@ def detect_timers_in_text(text: str, id_prefix: str) -> list[dict[str, Any]]:
     return timers
 
 
-def build_video_extraction_prompt(video: ExtractedVideoData, has_visual_video: bool) -> str:
+def build_video_extraction_prompt(
+    video: ExtractedVideoData,
+    has_visual_video: bool,
+    has_timestamped_frames: bool = False,
+) -> str:
     duration_hint = (
         f"{video.duration_seconds} seconds ({format_mmss(video.duration_seconds)})"
         if video.duration_seconds > 0
         else "unknown"
     )
-    combined = video.combined_text()
-    visual_note = (
-        "IMPORTANT: The actual video file is attached! Visually watch every scene in the video "
-        "so that each step's `timestampStartSeconds` and `timestampEndSeconds` accurately match "
-        "the EXACT seconds that cooking action appears on screen (e.g., creaming butter/sugar vs. "
-        "folding chocolate chips vs. scooping dough vs. baking), AND set `heroThumbnailSeconds` to "
-        "the exact second (typically 75%–95% through the video) with the sharpest, best-lit shot of the finished dish."
-        if has_visual_video
-        else "Align each step's `timestampStartSeconds` and `timestampEndSeconds` to the subtitle cues and video duration, and estimate `heroThumbnailSeconds` near the finished-dish reveal (75%–95% of video duration)."
-    )
+    combined = video.combined_text() or "(No text caption provided — extract all ingredients, measurements, temperatures, and steps directly from the video frames, on-screen text overlays, and audio!)"
+    if has_visual_video or has_timestamped_frames:
+        visual_note = (
+            "IMPORTANT: Real visual media from the cooking video is attached"
+            + (" (including 2-second timestamped frames AND video/audio)" if (has_visual_video and has_timestamped_frames) else "")
+            + "! Carefully READ ALL on-screen text overlays, ingredient cards, measurements, and listen to audio narration "
+            "even if the text caption is missing or sparse. Match each step's `timestampStartSeconds` and `timestampEndSeconds` "
+            "to the EXACT seconds that cooking action appears on screen (e.g., creaming butter/sugar vs. folding chocolate chips "
+            "vs. scooping dough vs. baking), AND set `heroThumbnailSeconds` to the exact second (typically 75%–95% through the video) "
+            "with the sharpest, best-lit shot of the finished dish."
+        )
+    else:
+        visual_note = (
+            "Align each step's `timestampStartSeconds` and `timestampEndSeconds` to the subtitle cues and video duration, "
+            "and estimate `heroThumbnailSeconds` near the finished-dish reveal (75%–95% of video duration)."
+        )
     return f"""You are an expert culinary AI assistant extracting an exact, cookable structured recipe from a social media cooking video.
 
 Video Platform: {video.platform}
@@ -676,12 +687,38 @@ async def _upload_video_to_gemini_files(
     return file_uri, file_name
 
 
+def _guess_video_mime_type(path_str: str) -> str:
+    lower = path_str.lower()
+    if lower.endswith(".mov"):
+        return "video/quicktime"
+    if lower.endswith(".webm"):
+        return "video/webm"
+    return "video/mp4"
+
+
+def _build_timestamped_frame_parts(frames: list[tuple[int, bytes]]) -> list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    for ts_sec, jpeg_bytes in frames:
+        parts.append({"text": f"[Video Frame at {format_mmss(ts_sec)} ({ts_sec}s)]"})
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": "image/jpeg",
+                    "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                }
+            }
+        )
+    return parts
+
+
 async def _generate_recipe_json_with_fallbacks(
     prompt: str,
     api_key: str,
     http_client: httpx.AsyncClient,
     *,
     video_media_part: dict[str, Any] | None = None,
+    frame_media_parts: list[dict[str, Any]] | None = None,
+    allow_text_only_fallback: bool = True,
     retry_delay_seconds: float = 2.0,
     max_retries_per_model: int = 2,
 ) -> tuple[dict[str, Any], str]:
@@ -692,11 +729,14 @@ async def _generate_recipe_json_with_fallbacks(
 
     models = await discover_flash_models(clean_key, http_client)
     errors: list[str] = []
+    has_frames = bool(frame_media_parts)
 
-    def make_body(include_video: bool) -> dict[str, Any]:
+    def make_body(include_video: bool, include_frames: bool) -> dict[str, Any]:
         parts: list[dict[str, Any]] = []
         if include_video and video_media_part is not None:
             parts.append(video_media_part)
+        if include_frames and frame_media_parts:
+            parts.extend(frame_media_parts)
         parts.append({"text": prompt})
         return {
             "contents": [{"role": "user", "parts": parts}],
@@ -715,14 +755,16 @@ async def _generate_recipe_json_with_fallbacks(
     for model_id in models:
         url = f"{GEMINI_API_BASE}/models/{model_id}:generateContent"
         include_video = video_media_part is not None
+        include_frames = has_frames
 
         for attempt in range(max_retries_per_model + 1):
+            has_any_media = include_video or include_frames
             try:
                 response = await http_client.post(
                     url,
                     headers=headers,
-                    json=make_body(include_video),
-                    timeout=90.0 if include_video else 60.0,
+                    json=make_body(include_video, include_frames),
+                    timeout=110.0 if has_any_media else 60.0,
                 )
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 errors.append(f"{model_id} attempt {attempt + 1}: {type(exc).__name__}")
@@ -746,10 +788,20 @@ async def _generate_recipe_json_with_fallbacks(
                     continue
                 break
 
-            # If a model rejects the video payload with HTTP 400, retry text-only once
+            # If a model rejects the video payload with HTTP 400, gracefully degrade:
+            # video+frames -> frames-only -> text-only (if usable text exists)
             if status == 400 and include_video:
-                errors.append(f"{model_id} video HTTP 400, retrying text-only")
                 include_video = False
+                if include_frames:
+                    errors.append(f"{model_id} video HTTP 400, retrying with 2s frames")
+                    continue
+                if allow_text_only_fallback:
+                    errors.append(f"{model_id} video HTTP 400, retrying text-only")
+                    continue
+
+            if status == 400 and include_frames and allow_text_only_fallback:
+                errors.append(f"{model_id} frames HTTP 400, retrying text-only")
+                include_frames = False
                 continue
 
             if status in (404, 400) or status != 200:
@@ -776,47 +828,76 @@ async def extract_recipe_with_gemini(
     http_client: httpx.AsyncClient | None = None,
     *,
     retry_delay_seconds: float = 2.0,
+    include_timestamped_frames: bool = False,
 ) -> tuple[dict[str, Any], str]:
-    """Extracts a structured recipe using video frames (when cached) + captions/metadata."""
+    """Extracts a structured recipe using video + 2s timestamped frames (when cached) + captions/metadata."""
     if not video.has_usable_text() and video.video_file_path is None:
         raise ValueError("No readable video caption, description, or video file to send to Gemini.")
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=90.0)
+    client = http_client or httpx.AsyncClient(timeout=110.0)
     uploaded_file_name = ""
     media_part: dict[str, Any] | None = None
+    frame_parts: list[dict[str, Any]] = []
 
     try:
-        # Attach short cached video so Gemini visually aligns step start/end timestamps
+        # Attach cached video (inline <=10MB or Gemini Files API <=50MB) for audio + motion
         if video.video_file_path is not None and video.video_file_path.is_file():
+            mime_type = _guess_video_mime_type(str(video.video_file_path))
             try:
                 video_bytes = video.video_file_path.read_bytes()
                 if 0 < len(video_bytes) <= INLINE_VIDEO_LIMIT_BYTES:
                     media_part = {
                         "inline_data": {
-                            "mime_type": "video/mp4",
+                            "mime_type": mime_type,
                             "data": base64.b64encode(video_bytes).decode("ascii"),
                         }
                     }
                 elif len(video_bytes) > INLINE_VIDEO_LIMIT_BYTES:
                     file_uri, uploaded_file_name = await _upload_video_to_gemini_files(
-                        client, api_key.strip(), video_bytes, "video/mp4"
+                        client, api_key.strip(), video_bytes, mime_type
                     )
                     media_part = {
                         "file_data": {
-                            "mime_type": "video/mp4",
+                            "mime_type": mime_type,
                             "file_uri": file_uri,
                         }
                     }
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Video attachment skipped, falling back to text-only: %s", exc)
+                logger.warning("Video attachment skipped, trying 2s frame extraction: %s", exc)
                 media_part = None
 
+            # Extract 2-second timestamped frames when requested (direct uploads),
+            # when caption text is sparse/empty (Instagram Reels with on-screen ingredients),
+            # or as a resilient fallback when full video upload failed.
+            should_extract_frames = (
+                include_timestamped_frames
+                or media_part is None
+                or not video.has_usable_text()
+                or video.platform == "instagram"
+            )
+            if should_extract_frames:
+                frames = await asyncio.to_thread(
+                    extract_timestamped_frames_jpeg,
+                    video.video_file_path,
+                    interval_seconds=2.0,
+                    max_frames=28,
+                    max_width=512,
+                )
+                if frames:
+                    frame_parts = _build_timestamped_frame_parts(frames)
+
         parsed, model_used = await _generate_recipe_json_with_fallbacks(
-            build_video_extraction_prompt(video, has_visual_video=media_part is not None),
+            build_video_extraction_prompt(
+                video,
+                has_visual_video=media_part is not None,
+                has_timestamped_frames=bool(frame_parts),
+            ),
             api_key,
             client,
             video_media_part=media_part,
+            frame_media_parts=frame_parts or None,
+            allow_text_only_fallback=video.has_usable_text(),
             retry_delay_seconds=retry_delay_seconds,
         )
         return normalize_to_flutter_recipe(parsed, video), model_used

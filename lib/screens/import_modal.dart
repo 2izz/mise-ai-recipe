@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../models/recipe.dart';
 import '../services/gemini_recipe_service.dart';
 import '../services/share_intent_service.dart';
+import '../services/web_video_picker.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/recipe_cover_art.dart';
@@ -13,14 +14,19 @@ import '../widgets/tactile_press.dart';
 import 'recipe_editor_screen.dart';
 import 'recipe_overview_screen.dart';
 
+/// Optional video picker override for widget tests without native file dialogs.
+typedef ImportVideoPickerOverride = Future<PickedVideoFile?> Function();
+
 /// Multi-source recipe importer sheet supporting:
 /// 1) Video Link (TikTok, YouTube, Instagram Reels)
-/// 2) Paste Text (notes, blogs, messages)
-/// Validates links before network requests, never fabricates fake fallback
+/// 2) Upload Video (screen recordings or saved Reels .mp4 / .mov up to 50 MB)
+/// 3) Paste Text (notes, blogs, messages)
+/// Validates inputs before network requests, never fabricates fake fallback
 /// recipes, and preserves user input with crisp inline error feedback.
 Future<void> showRecipeImportModal(
   BuildContext context, {
   String? initialSharedPayload,
+  ImportVideoPickerOverride? videoPickerOverride,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -37,24 +43,31 @@ Future<void> showRecipeImportModal(
     ),
     builder: (ctx) => _ImportModalBody(
       initialSharedPayload: initialSharedPayload,
+      videoPickerOverride: videoPickerOverride,
     ),
   );
 }
 
 class _ImportModalBody extends StatefulWidget {
   final String? initialSharedPayload;
+  final ImportVideoPickerOverride? videoPickerOverride;
 
-  const _ImportModalBody({this.initialSharedPayload});
+  const _ImportModalBody({
+    this.initialSharedPayload,
+    this.videoPickerOverride,
+  });
 
   @override
   State<_ImportModalBody> createState() => _ImportModalBodyState();
 }
 
 class _ImportModalBodyState extends State<_ImportModalBody> {
-  int _tabIndex = 0; // 0 = Video Link, 1 = Paste Text
+  int _tabIndex = 0; // 0 = Video Link, 1 = Upload Video, 2 = Paste Text
   final _urlCtrl = TextEditingController();
   final _textCtrl = TextEditingController();
 
+  PickedVideoFile? _pickedVideo;
+  bool _isPickingVideo = false;
   bool _isExtracting = false;
   ImportStage _stage = ImportStage.readingTranscript;
   RecipeImportResult? _result;
@@ -72,7 +85,7 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
         _tabIndex = 0;
         _urlCtrl.text = payload;
       } else {
-        _tabIndex = 1;
+        _tabIndex = 2;
         _textCtrl.text = payload;
       }
       WidgetsBinding.instance.addPostFrameCallback((_) => _runExtraction());
@@ -96,12 +109,60 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
     super.dispose();
   }
 
+  Future<void> _pickVideoFile() async {
+    if (_isPickingVideo || _isExtracting) return;
+    HapticFeedback.lightImpact();
+    setState(() {
+      _isPickingVideo = true;
+      _inlineError = null;
+      _errorDetail = null;
+    });
+
+    try {
+      final picked = widget.videoPickerOverride != null
+          ? await widget.videoPickerOverride!()
+          : await pickVideoFileForImport();
+
+      if (!mounted) return;
+      if (picked == null) {
+        setState(() => _isPickingVideo = false);
+        return;
+      }
+
+      if (picked.sizeBytes > GeminiRecipeService.maxUploadVideoBytes) {
+        setState(() {
+          _isPickingVideo = false;
+          _pickedVideo = null;
+          _inlineError =
+              'Video is ${picked.formattedSize} (max 50 MB). Trim the clip or record just the recipe portion.';
+          _errorDetail = null;
+          _suggestPasteText = false;
+        });
+        return;
+      }
+
+      setState(() {
+        _isPickingVideo = false;
+        _pickedVideo = picked;
+        _inlineError = null;
+        _errorDetail = null;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isPickingVideo = false;
+        _inlineError = 'Could not open your video library on this device.';
+        _errorDetail = null;
+      });
+    }
+  }
+
   Future<void> _runExtraction() async {
     final app = AppStateScope.read(context);
-    final input = _tabIndex == 0 ? _urlCtrl.text.trim() : _textCtrl.text.trim();
 
     // Upfront client-side validation before any network call
     if (_tabIndex == 0) {
+      final input = _urlCtrl.text.trim();
       final urlErr = GeminiRecipeService.validateVideoUrl(input);
       if (urlErr != null) {
         HapticFeedback.lightImpact();
@@ -113,17 +174,38 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
         });
         return;
       }
-    } else if (input.length < 12) {
-      HapticFeedback.lightImpact();
-      setState(() {
-        _inlineError = 'Paste a recipe with ingredients and instructions to format it.';
-        _errorDetail = null;
-        _suggestPasteText = false;
-        _result = null;
-      });
-      return;
+    } else if (_tabIndex == 1) {
+      if (_pickedVideo == null) {
+        await _pickVideoFile();
+        if (!mounted || _pickedVideo == null) return;
+      }
+      if (_pickedVideo!.sizeBytes > GeminiRecipeService.maxUploadVideoBytes) {
+        HapticFeedback.lightImpact();
+        setState(() {
+          _inlineError =
+              'Video exceeds the 50 MB limit. Trim the clip and try again.';
+          _errorDetail = null;
+          _suggestPasteText = false;
+          _result = null;
+        });
+        return;
+      }
+    } else {
+      final input = _textCtrl.text.trim();
+      if (input.length < 12) {
+        HapticFeedback.lightImpact();
+        setState(() {
+          _inlineError =
+              'Paste a recipe with ingredients and instructions to format it.';
+          _errorDetail = null;
+          _suggestPasteText = false;
+          _result = null;
+        });
+        return;
+      }
     }
 
+    if (!mounted) return;
     FocusScope.of(context).unfocus();
     HapticFeedback.lightImpact();
 
@@ -137,22 +219,36 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
     });
 
     try {
-      final result = _tabIndex == 0
-          ? await app.geminiService.importFromVideoUrl(
-              url: input,
-              apiKey: app.geminiApiKey,
-              backendUrl: app.backendUrl,
-              onStageChanged: (stage) {
-                if (mounted) setState(() => _stage = stage);
-              },
-            )
-          : await app.geminiService.importFromRawText(
-              rawText: input,
-              apiKey: app.geminiApiKey,
-              onStageChanged: (stage) {
-                if (mounted) setState(() => _stage = stage);
-              },
-            );
+      final RecipeImportResult result;
+      if (_tabIndex == 0) {
+        result = await app.geminiService.importFromVideoUrl(
+          url: _urlCtrl.text.trim(),
+          apiKey: app.geminiApiKey,
+          backendUrl: app.backendUrl,
+          onStageChanged: (stage) {
+            if (mounted) setState(() => _stage = stage);
+          },
+        );
+      } else if (_tabIndex == 1) {
+        final video = _pickedVideo!;
+        result = await app.geminiService.importFromVideoFile(
+          videoBytes: video.bytes,
+          fileName: video.name,
+          apiKey: app.geminiApiKey,
+          backendUrl: app.backendUrl,
+          onStageChanged: (stage) {
+            if (mounted) setState(() => _stage = stage);
+          },
+        );
+      } else {
+        result = await app.geminiService.importFromRawText(
+          rawText: _textCtrl.text.trim(),
+          apiKey: app.geminiApiKey,
+          onStageChanged: (stage) {
+            if (mounted) setState(() => _stage = stage);
+          },
+        );
+      }
 
       if (!mounted) return;
       HapticFeedback.lightImpact();
@@ -213,6 +309,12 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
     final theme = Theme.of(context);
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
+    final primaryButtonLabel = switch (_tabIndex) {
+      0 => 'Import Recipe',
+      1 => _pickedVideo == null ? 'Choose Video' : 'Extract Recipe from Video',
+      _ => 'Format Recipe',
+    };
+
     return Padding(
       padding: EdgeInsets.fromLTRB(20, 4, 20, 24 + bottomInset),
       child: SingleChildScrollView(
@@ -224,12 +326,12 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
             Text('Import Recipe', style: theme.textTheme.headlineMedium),
             const SizedBox(height: 4),
             Text(
-              'Save from a cooking video link or paste recipe notes.',
+              'Save from a video link, upload a Reel recording, or paste notes.',
               style: theme.textTheme.bodySmall,
             ),
             const SizedBox(height: 18),
 
-            // Segmented mode switcher
+            // 3-tab Segmented mode switcher
             if (!_isExtracting && _result == null) ...[
               Container(
                 padding: const EdgeInsets.all(3),
@@ -253,10 +355,19 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
                       }),
                     ),
                     _SegmentButton(
-                      label: 'Paste Text',
+                      label: 'Upload Video',
                       selected: _tabIndex == 1,
                       onTap: () => setState(() {
                         _tabIndex = 1;
+                        _inlineError = null;
+                        _errorDetail = null;
+                      }),
+                    ),
+                    _SegmentButton(
+                      label: 'Paste Text',
+                      selected: _tabIndex == 2,
+                      onTap: () => setState(() {
+                        _tabIndex = 2;
                         _inlineError = null;
                         _errorDetail = null;
                       }),
@@ -266,17 +377,30 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
               ),
               const SizedBox(height: 16),
 
-              if (_tabIndex == 0) _buildVideoTab(theme) else _buildTextTab(theme),
+              if (_tabIndex == 0)
+                _buildVideoTab(theme)
+              else if (_tabIndex == 1)
+                _buildUploadVideoTab(theme)
+              else
+                _buildTextTab(theme),
 
               if (_inlineError != null) ...[
                 const SizedBox(height: 12),
                 _InlineErrorBanner(
                   message: _inlineError!,
                   detail: _errorDetail,
-                  showSwitchToPaste: _suggestPasteText && _tabIndex == 0,
-                  onSwitchToPaste: () {
+                  showSwitchToUpload: _tabIndex == 0,
+                  showSwitchToPaste: _suggestPasteText && _tabIndex != 2,
+                  onSwitchToUpload: () {
                     setState(() {
                       _tabIndex = 1;
+                      _inlineError = null;
+                      _errorDetail = null;
+                    });
+                  },
+                  onSwitchToPaste: () {
+                    setState(() {
+                      _tabIndex = 2;
                       _inlineError = null;
                       _errorDetail = null;
                     });
@@ -286,14 +410,12 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
 
               const SizedBox(height: 18),
               TactilePress(
-                onTap: _runExtraction,
+                onTap: _isPickingVideo ? null : _runExtraction,
                 child: SizedBox(
                   width: double.infinity,
                   child: FilledButton(
-                    onPressed: _runExtraction,
-                    child: Text(
-                      _tabIndex == 0 ? 'Import Recipe' : 'Format Recipe',
-                    ),
+                    onPressed: _isPickingVideo ? null : _runExtraction,
+                    child: Text(primaryButtonLabel),
                   ),
                 ),
               ),
@@ -303,9 +425,11 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
             if (_isExtracting)
               ShimmerImportLoader(
                 currentStage: _stage,
-                sourceLabel: _tabIndex == 0
-                    ? RecipeSourceTypeX.detectFromUrl(_urlCtrl.text).label
-                    : 'recipe text',
+                sourceLabel: switch (_tabIndex) {
+                  0 => RecipeSourceTypeX.detectFromUrl(_urlCtrl.text).label,
+                  1 => 'uploaded video',
+                  _ => 'recipe text',
+                },
               ),
 
             // Extracted Result Preview Card
@@ -395,7 +519,142 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
         ),
         const SizedBox(height: 8),
         Text(
-          'Supports public TikTok, YouTube, and Instagram Reels links.',
+          'Supports public TikTok, YouTube, and Instagram Reels (including /share/ links).',
+          style: theme.textTheme.bodySmall,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildUploadVideoTab(ThemeData theme) {
+    final picked = _pickedVideo;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TactilePress(
+          onTap: _isPickingVideo ? null : _pickVideoFile,
+          child: Container(
+            key: const Key('import_pick_video_button'),
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 22),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest
+                  .withValues(alpha: 0.65),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: _inlineError != null
+                    ? theme.colorScheme.error
+                    : picked != null
+                        ? theme.colorScheme.primary.withValues(alpha: 0.55)
+                        : AppTheme.hairline(context),
+                width: picked != null || _inlineError != null ? 1.2 : 0.8,
+              ),
+            ),
+            child: _isPickingVideo
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 24,
+                        height: 24,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.2,
+                          color: theme.colorScheme.primary,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        'Loading video from your library...',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ],
+                  )
+                : picked == null
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primary
+                                  .withValues(alpha: 0.12),
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              Icons.video_library_outlined,
+                              color: theme.colorScheme.primary,
+                              size: 24,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            'Choose Video from Photos',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Pick a screen recording or saved Instagram Reel (.mp4, .mov · up to 50 MB)',
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          Container(
+                            width: 44,
+                            height: 44,
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primary
+                                  .withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Icon(
+                              Icons.movie_creation_outlined,
+                              color: theme.colorScheme.primary,
+                              size: 22,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  picked.name,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${picked.formattedSize} · Tap to change video',
+                                  style: AppTheme.tabular(
+                                    theme.textTheme.bodySmall,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Remove video',
+                            onPressed: () =>
+                                setState(() => _pickedVideo = null),
+                            icon: const Icon(Icons.close_rounded, size: 19),
+                          ),
+                        ],
+                      ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          'Great for Instagram Reels where ingredients appear only on screen — extracts synced clips, gram weights, and timers.',
           style: theme.textTheme.bodySmall,
         ),
       ],
@@ -426,7 +685,8 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
           minLines: 6,
           maxLines: 10,
           decoration: InputDecoration(
-            hintText: 'Paste a recipe caption, note, or ingredients and steps...',
+            hintText:
+                'Paste a recipe caption, note, or ingredients and steps...',
             alignLabelWithHint: true,
             enabledBorder: hasError ? errorBorder : null,
             focusedBorder: hasError ? errorBorder : null,
@@ -549,13 +809,17 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
 class _InlineErrorBanner extends StatelessWidget {
   final String message;
   final String? detail;
+  final bool showSwitchToUpload;
   final bool showSwitchToPaste;
+  final VoidCallback onSwitchToUpload;
   final VoidCallback onSwitchToPaste;
 
   const _InlineErrorBanner({
     required this.message,
     this.detail,
+    required this.showSwitchToUpload,
     required this.showSwitchToPaste,
+    required this.onSwitchToUpload,
     required this.onSwitchToPaste,
   });
 
@@ -606,19 +870,37 @@ class _InlineErrorBanner extends StatelessWidget {
               ),
             ),
           ],
-          if (showSwitchToPaste) ...[
-            const SizedBox(height: 6),
+          if (showSwitchToUpload || showSwitchToPaste) ...[
+            const SizedBox(height: 8),
             Padding(
               padding: const EdgeInsets.only(left: 26),
-              child: GestureDetector(
-                onTap: onSwitchToPaste,
-                child: Text(
-                  'Switch to Paste Text',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: theme.colorScheme.primary,
-                    decoration: TextDecoration.underline,
-                  ),
-                ),
+              child: Wrap(
+                spacing: 14,
+                runSpacing: 6,
+                children: [
+                  if (showSwitchToUpload)
+                    GestureDetector(
+                      onTap: onSwitchToUpload,
+                      child: Text(
+                        'Switch to Upload Video',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: theme.colorScheme.primary,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  if (showSwitchToPaste)
+                    GestureDetector(
+                      onTap: onSwitchToPaste,
+                      child: Text(
+                        'Switch to Paste Text',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: theme.colorScheme.primary,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
           ],
@@ -648,7 +930,7 @@ class _SegmentButton extends StatelessWidget {
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.symmetric(vertical: 9),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
           decoration: BoxDecoration(
             color: selected ? theme.colorScheme.surface : Colors.transparent,
             borderRadius: BorderRadius.circular(9),
@@ -668,7 +950,7 @@ class _SegmentButton extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              fontSize: 13.5,
+              fontSize: 12.5,
               fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
               color: selected
                   ? theme.colorScheme.onSurface
