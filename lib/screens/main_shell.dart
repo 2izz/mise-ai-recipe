@@ -21,8 +21,6 @@ class MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<MainShell> {
-  int _tabIndex = 0;
-
   void _openImportModal({String? sharedPayload}) {
     HapticFeedback.lightImpact();
     showRecipeImportModal(context, initialSharedPayload: sharedPayload);
@@ -57,7 +55,7 @@ class _MainShellState extends State<MainShell> {
         bottom: false,
         child: Stack(
           children: [
-            IndexedStack(index: _tabIndex, children: screens),
+            IndexedStack(index: app.activeTabIndex, children: screens),
 
             // Persistent Floating Timer Pill Bar right above the bottom bar
             Positioned(
@@ -78,10 +76,10 @@ class _MainShellState extends State<MainShell> {
               child: SafeArea(
                 top: false,
                 child: _EditorialBottomBar(
-                  selectedIndex: _tabIndex,
+                  selectedIndex: app.activeTabIndex,
                   groceryBadgeCount: app.uncheckedGroceryCount,
                   onSelectTab: (idx) {
-                    setState(() => _tabIndex = idx);
+                    app.setActiveTabIndex(idx);
                   },
                   onImportTap: () => _openImportModal(),
                 ),

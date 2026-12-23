@@ -72,6 +72,39 @@ class RecipeImportResult {
   });
 }
 
+/// Callback invoked when Gemini returns a `functionCall` inside Ask Chip.
+typedef ChipToolExecutor
+    = Future<({Map<String, dynamic> response, String? confirmationPill})>
+        Function(String toolName, Map<String, dynamic> args);
+
+class ChipChatTurn {
+  final String role; // 'user' | 'model'
+  final String text;
+  final String? imageBase64;
+  final String? imageMimeType;
+
+  const ChipChatTurn({
+    required this.role,
+    required this.text,
+    this.imageBase64,
+    this.imageMimeType,
+  });
+}
+
+class ChipAssistantResult {
+  final String reply;
+  final List<String> actionPills;
+  final bool usedLiveGemini;
+  final String? modelUsed;
+
+  const ChipAssistantResult({
+    required this.reply,
+    this.actionPills = const [],
+    required this.usedLiveGemini,
+    this.modelUsed,
+  });
+}
+
 /// Pluggable video metadata & transcript extractor hook.
 /// Supports YouTube oEmbed directly and exposes [customTranscriptEndpoint]
 /// for hooking up a server-side Whisper / yt-dlp / Apify transcript service.
@@ -781,30 +814,308 @@ class GeminiRecipeService {
     throw Exception('All Gemini flash models failed (${summary.join(' ; ')})');
   }
 
-  /// Sends a conversational turn to "Chip", Mise's kitchen assistant, using
-  /// the configured Gemini API key (with the same auto-discovered flash model
-  /// fallback & retry chain). Includes full context on the user's saved recipes,
-  /// currently open recipe, and Mise app features.
-  Future<({String reply, bool usedLiveGemini, String? modelUsed})>
-      askChipKitchenAssistant({
+  /// Gemini v1beta `functionDeclarations` giving Chip full control over Mise.
+  static List<Map<String, dynamic>> get chipFunctionDeclarations => [
+        {
+          'name': 'set_theme_mode',
+          'description':
+              'Immediately switches and persists the app appearance theme.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'mode': {
+                'type': 'STRING',
+                'enum': ['light', 'dark', 'system'],
+                'description': 'Target theme mode.',
+              },
+            },
+            'required': ['mode'],
+          },
+        },
+        {
+          'name': 'set_default_metric',
+          'description':
+              'Toggles and persists the Default to Metric (g) setting for ingredient weights.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'enabled': {
+                'type': 'BOOLEAN',
+                'description': 'True to default to grams (g), false for cups & spoons.',
+              },
+            },
+            'required': ['enabled'],
+          },
+        },
+        {
+          'name': 'create_and_save_recipe',
+          'description':
+              'Creates a complete structured recipe (with gram + volume ingredient amounts and timerSeconds on timed steps) and saves it directly into the Recipe Library.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'title': {'type': 'STRING', 'description': 'Recipe title.'},
+              'description': {
+                'type': 'STRING',
+                'description': 'Short appetizing summary.',
+              },
+              'prepMinutes': {'type': 'INTEGER', 'description': 'Prep time in minutes.'},
+              'cookMinutes': {'type': 'INTEGER', 'description': 'Cook/bake time in minutes.'},
+              'yieldText': {
+                'type': 'STRING',
+                'description': 'Exact yield string, e.g. "6 large cookies" or "4 servings".',
+              },
+              'difficulty': {
+                'type': 'STRING',
+                'enum': ['easy', 'medium', 'hard'],
+                'description': 'Difficulty level.',
+              },
+              'tags': {
+                'type': 'ARRAY',
+                'items': {'type': 'STRING'},
+                'description': 'Category tags like Baking, Quick Meals, Chicken, Desserts.',
+              },
+              'ingredients': {
+                'type': 'ARRAY',
+                'items': {
+                  'type': 'OBJECT',
+                  'properties': {
+                    'name': {'type': 'STRING'},
+                    'quantity': {'type': 'NUMBER'},
+                    'unit': {'type': 'STRING'},
+                    'grams': {'type': 'NUMBER'},
+                    'aisle': {'type': 'STRING'},
+                    'prepNote': {'type': 'STRING'},
+                  },
+                  'required': ['name', 'quantity', 'unit', 'grams'],
+                },
+              },
+              'steps': {
+                'type': 'ARRAY',
+                'items': {
+                  'type': 'OBJECT',
+                  'properties': {
+                    'title': {'type': 'STRING'},
+                    'instruction': {'type': 'STRING'},
+                    'timerSeconds': {'type': 'INTEGER'},
+                    'chefTip': {'type': 'STRING'},
+                  },
+                  'required': ['title', 'instruction'],
+                },
+              },
+            },
+            'required': ['title', 'ingredients', 'steps'],
+          },
+        },
+        {
+          'name': 'import_recipe_url',
+          'description':
+              'Imports a recipe from a public TikTok, YouTube, or Instagram Reels link and saves it to the Library.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'url': {
+                'type': 'STRING',
+                'description': 'Full http(s) TikTok, YouTube, or Instagram video URL.',
+              },
+            },
+            'required': ['url'],
+          },
+        },
+        {
+          'name': 'update_recipe',
+          'description':
+              'Edits an existing saved recipe (title, description, yield, times, notes, ingredients, or steps).',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'recipeTitleOrId': {
+                'type': 'STRING',
+                'description': 'Title or ID of the saved recipe to edit.',
+              },
+              'updates': {
+                'type': 'OBJECT',
+                'properties': {
+                  'title': {'type': 'STRING'},
+                  'description': {'type': 'STRING'},
+                  'yieldText': {'type': 'STRING'},
+                  'prepMinutes': {'type': 'INTEGER'},
+                  'cookMinutes': {'type': 'INTEGER'},
+                  'difficulty': {
+                    'type': 'STRING',
+                    'enum': ['easy', 'medium', 'hard'],
+                  },
+                  'personalNotes': {'type': 'STRING'},
+                  'ingredients': {
+                    'type': 'ARRAY',
+                    'items': {
+                      'type': 'OBJECT',
+                      'properties': {
+                        'name': {'type': 'STRING'},
+                        'quantity': {'type': 'NUMBER'},
+                        'unit': {'type': 'STRING'},
+                        'grams': {'type': 'NUMBER'},
+                        'aisle': {'type': 'STRING'},
+                      },
+                      'required': ['name', 'quantity', 'unit'],
+                    },
+                  },
+                  'steps': {
+                    'type': 'ARRAY',
+                    'items': {
+                      'type': 'OBJECT',
+                      'properties': {
+                        'title': {'type': 'STRING'},
+                        'instruction': {'type': 'STRING'},
+                        'timerSeconds': {'type': 'INTEGER'},
+                      },
+                      'required': ['title', 'instruction'],
+                    },
+                  },
+                },
+              },
+            },
+            'required': ['recipeTitleOrId', 'updates'],
+          },
+        },
+        {
+          'name': 'delete_recipe',
+          'description': 'Deletes a saved recipe from the user Recipe Library.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'recipeTitleOrId': {
+                'type': 'STRING',
+                'description': 'Title or ID of the recipe to delete.',
+              },
+            },
+            'required': ['recipeTitleOrId'],
+          },
+        },
+        {
+          'name': 'toggle_favorite_recipe',
+          'description': 'Favorites or unfavorites a saved recipe.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'recipeTitleOrId': {
+                'type': 'STRING',
+                'description': 'Title or ID of the recipe.',
+              },
+              'isFavorite': {
+                'type': 'BOOLEAN',
+                'description': 'True to favorite, false to unfavorite.',
+              },
+            },
+            'required': ['recipeTitleOrId', 'isFavorite'],
+          },
+        },
+        {
+          'name': 'manage_groceries',
+          'description':
+              'Adds custom grocery items, adds all ingredients from a saved recipe to Groceries, or clears checked grocery items.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'action': {
+                'type': 'STRING',
+                'enum': ['add_items', 'add_from_recipe', 'clear_checked'],
+                'description': 'Grocery list operation to perform.',
+              },
+              'items': {
+                'type': 'ARRAY',
+                'items': {
+                  'type': 'OBJECT',
+                  'properties': {
+                    'name': {'type': 'STRING'},
+                    'amount': {'type': 'STRING'},
+                    'aisle': {'type': 'STRING'},
+                  },
+                  'required': ['name'],
+                },
+                'description': 'Items to add when action is add_items.',
+              },
+              'recipeTitleOrId': {
+                'type': 'STRING',
+                'description': 'Recipe title or ID when action is add_from_recipe.',
+              },
+            },
+            'required': ['action'],
+          },
+        },
+        {
+          'name': 'start_timer',
+          'description':
+              'Starts a live countdown timer in Mise and schedules its background push notification if enabled.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'label': {
+                'type': 'STRING',
+                'description': 'Short timer label, e.g. "Bake Cookies" or "Simmer Sauce".',
+              },
+              'durationSeconds': {
+                'type': 'INTEGER',
+                'description': 'Timer duration in whole seconds (e.g. 720 for 12 minutes).',
+              },
+            },
+            'required': ['label', 'durationSeconds'],
+          },
+        },
+        {
+          'name': 'navigate_app',
+          'description':
+              'Switches app tabs or opens a specific recipe overview or Cook Mode screen.',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'destination': {
+                'type': 'STRING',
+                'enum': [
+                  'recipes',
+                  'favorites',
+                  'groceries',
+                  'settings',
+                  'recipe_detail',
+                  'cook_mode',
+                ],
+                'description': 'Destination tab or screen.',
+              },
+              'recipeTitleOrId': {
+                'type': 'STRING',
+                'description': 'Required when destination is recipe_detail or cook_mode.',
+              },
+            },
+            'required': ['destination'],
+          },
+        },
+      ];
+
+  /// Sends a multimodal + function-calling turn to "Chip", Mise's kitchen
+  /// assistant. Supports uploaded JPEG/PNG photos (`inlineData`) and a full
+  /// multi-turn Gemini `functionCall` -> `functionResponse` execution loop.
+  Future<ChipAssistantResult> askChipKitchenAssistant({
     required String userMessage,
-    required List<({String role, String text})> history,
+    required List<ChipChatTurn> history,
     required String apiKey,
     required List<Recipe> savedRecipes,
     Recipe? currentRecipe,
+    String? imageBase64,
+    String imageMimeType = 'image/jpeg',
+    ChipToolExecutor? onExecuteTool,
   }) async {
     final effectiveKey = resolveApiKey(apiKey);
     final trimmedMsg = userMessage.trim();
 
     if (effectiveKey.isEmpty) {
-      return (
+      return ChipAssistantResult(
         reply: _offlineChipReply(
           trimmedMsg,
           savedRecipes: savedRecipes,
           currentRecipe: currentRecipe,
+          hasImage: imageBase64 != null && imageBase64.isNotEmpty,
         ),
         usedLiveGemini: false,
-        modelUsed: null,
       );
     }
 
@@ -814,45 +1125,41 @@ class GeminiRecipeService {
     );
 
     final contents = <Map<String, dynamic>>[
-      {
-        'role': 'user',
-        'parts': [
-          {'text': systemPrompt},
-        ],
-      },
-      {
-        'role': 'model',
-        'parts': [
-          {
-            'text':
-                'Got it! I am Chip, your friendly Mise kitchen companion. Ready to help with cooking, substitutions, baking tips, or anything inside Mise.',
-          },
-        ],
-      },
       for (final turn in history.length > 10
           ? history.sublist(history.length - 10)
           : history)
         {
           'role': turn.role == 'user' ? 'user' : 'model',
-          'parts': [
-            {'text': turn.text},
+          'parts': <Map<String, dynamic>>[
+            if (turn.imageBase64 != null && turn.imageBase64!.isNotEmpty)
+              {
+                'inlineData': {
+                  'mimeType': turn.imageMimeType ?? 'image/jpeg',
+                  'data': turn.imageBase64!,
+                },
+              },
+            if (turn.text.trim().isNotEmpty) {'text': turn.text},
           ],
         },
       {
         'role': 'user',
-        'parts': [
-          {'text': trimmedMsg},
+        'parts': <Map<String, dynamic>>[
+          if (imageBase64 != null && imageBase64.isNotEmpty)
+            {
+              'inlineData': {
+                'mimeType': imageMimeType,
+                'data': imageBase64,
+              },
+            },
+          {
+            'text': trimmedMsg.isNotEmpty
+                ? trimmedMsg
+                : 'Please take a look at this photo and help me out!',
+          },
         ],
       },
     ];
 
-    final encodedBody = jsonEncode({
-      'contents': contents,
-      'generationConfig': {
-        'temperature': 0.65,
-        'maxOutputTokens': 1024,
-      },
-    });
     final headers = {
       'Content-Type': 'application/json',
       'x-goog-api-key': effectiveKey,
@@ -860,75 +1167,176 @@ class GeminiRecipeService {
 
     final models = await discoverFlashModels(effectiveKey);
     final errors = <String>[];
+    final actionPills = <String>[];
 
     for (final modelId in models) {
       final uri = Uri.parse(
         'https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent',
       );
-      for (var attempt = 0; attempt <= 2; attempt++) {
-        http.Response response;
-        try {
-          response = await _client
-              .post(uri, headers: headers, body: encodedBody)
-              .timeout(const Duration(seconds: 35));
-        } catch (e) {
-          errors.add('$modelId: $e');
-          if (attempt < 2) {
-            if (retryDelay > Duration.zero) {
-              await Future<void>.delayed(retryDelay);
+      final workingContents = List<Map<String, dynamic>>.from(contents);
+      var modelFailed = false;
+
+      // Multi-turn function-calling loop (up to 5 sequential tool rounds)
+      for (var round = 0; round < 5; round++) {
+        final payload = <String, dynamic>{
+          'systemInstruction': {
+            'parts': [
+              {'text': systemPrompt},
+            ],
+          },
+          'contents': workingContents,
+          'generationConfig': {
+            'temperature': 0.55,
+            'maxOutputTokens': 1536,
+          },
+          if (onExecuteTool != null)
+            'tools': [
+              {'functionDeclarations': chipFunctionDeclarations},
+            ],
+        };
+        final encodedBody = jsonEncode(payload);
+
+        http.Response? okResponse;
+        for (var attempt = 0; attempt <= 2; attempt++) {
+          http.Response response;
+          try {
+            response = await _client
+                .post(uri, headers: headers, body: encodedBody)
+                .timeout(const Duration(seconds: 40));
+          } catch (e) {
+            errors.add('$modelId: $e');
+            if (attempt < 2) {
+              if (retryDelay > Duration.zero) {
+                await Future<void>.delayed(retryDelay);
+              }
+              continue;
             }
-            continue;
+            break;
           }
+
+          final status = response.statusCode;
+          if (status == 401 || status == 403) {
+            throw Exception(
+              'Your Gemini API key was rejected (HTTP $status). Check it in Settings.',
+            );
+          }
+          if (status == 503 || status == 429) {
+            errors.add('$modelId HTTP $status');
+            if (attempt < 2) {
+              if (retryDelay > Duration.zero) {
+                await Future<void>.delayed(retryDelay);
+              }
+              continue;
+            }
+            break;
+          }
+          if (status != 200) {
+            errors.add('$modelId HTTP $status');
+            break;
+          }
+          okResponse = response;
           break;
         }
 
-        final status = response.statusCode;
-        if (status == 401 || status == 403) {
-          throw Exception('Your Gemini API key was rejected (HTTP $status). Check it in Settings.');
-        }
-        if (status == 503 || status == 429) {
-          errors.add('$modelId HTTP $status');
-          if (attempt < 2) {
-            if (retryDelay > Duration.zero) {
-              await Future<void>.delayed(retryDelay);
-            }
-            continue;
-          }
-          break;
-        }
-        if (status != 200) {
-          errors.add('$modelId HTTP $status');
+        if (okResponse == null) {
+          modelFailed = true;
           break;
         }
 
         try {
-          final envelope = jsonDecode(response.body) as Map<String, dynamic>;
+          final envelope = jsonDecode(okResponse.body) as Map<String, dynamic>;
           final candidates = envelope['candidates'] as List<dynamic>? ?? [];
-          if (candidates.isEmpty || candidates.first is! Map) break;
+          if (candidates.isEmpty || candidates.first is! Map) {
+            modelFailed = true;
+            break;
+          }
+
           final first = Map<String, dynamic>.from(candidates.first as Map);
           final content = first['content'] is Map
               ? Map<String, dynamic>.from(first['content'] as Map)
               : const <String, dynamic>{};
-          final parts = content['parts'] as List<dynamic>? ?? [];
-          final buffer = StringBuffer();
-          for (final rawPart in parts) {
+          final rawParts = content['parts'] as List<dynamic>? ?? [];
+
+          final functionCalls = <Map<String, dynamic>>[];
+          final textBuffer = StringBuffer();
+
+          for (final rawPart in rawParts) {
             if (rawPart is! Map) continue;
-            if (rawPart['thought'] == true) continue;
-            final t = rawPart['text']?.toString();
+            final partMap = Map<String, dynamic>.from(rawPart);
+            if (partMap['functionCall'] is Map) {
+              functionCalls.add(
+                Map<String, dynamic>.from(partMap['functionCall'] as Map),
+              );
+              continue;
+            }
+            if (partMap['thought'] == true) continue;
+            final t = partMap['text']?.toString();
             if (t != null && t.trim().isNotEmpty) {
-              if (buffer.isNotEmpty) buffer.write('\n');
-              buffer.write(t.trim());
+              if (textBuffer.isNotEmpty) textBuffer.write('\n');
+              textBuffer.write(t.trim());
             }
           }
-          final reply = buffer.toString().trim();
-          if (reply.isNotEmpty) {
-            return (reply: reply, usedLiveGemini: true, modelUsed: modelId);
+
+          // Execute requested tools and feed functionResponse back to Gemini
+          if (functionCalls.isNotEmpty && onExecuteTool != null) {
+            workingContents.add({
+              'role': 'model',
+              'parts': rawParts,
+            });
+
+            final responseParts = <Map<String, dynamic>>[];
+            for (final fc in functionCalls) {
+              final fnName = (fc['name'] ?? '').toString();
+              final fnArgs = fc['args'] is Map
+                  ? Map<String, dynamic>.from(fc['args'] as Map)
+                  : <String, dynamic>{};
+
+              final toolOutcome = await onExecuteTool(fnName, fnArgs);
+              if (toolOutcome.confirmationPill != null &&
+                  toolOutcome.confirmationPill!.trim().isNotEmpty) {
+                actionPills.add(toolOutcome.confirmationPill!.trim());
+              }
+              responseParts.add({
+                'functionResponse': {
+                  'name': fnName,
+                  'response': toolOutcome.response,
+                },
+              });
+            }
+
+            workingContents.add({
+              'role': 'user',
+              'parts': responseParts,
+            });
+            continue;
           }
+
+          final reply = textBuffer.toString().trim();
+          if (reply.isNotEmpty || actionPills.isNotEmpty) {
+            return ChipAssistantResult(
+              reply: reply.isNotEmpty ? reply : 'Done! ${actionPills.join(' · ')}',
+              actionPills: List.unmodifiable(actionPills),
+              usedLiveGemini: true,
+              modelUsed: modelId,
+            );
+          }
+
+          modelFailed = true;
           break;
         } catch (e) {
           errors.add('$modelId parse: $e');
+          modelFailed = true;
           break;
         }
+      }
+
+      if (!modelFailed && actionPills.isNotEmpty) {
+        return ChipAssistantResult(
+          reply: 'All set! ${actionPills.join(' · ')}',
+          actionPills: List.unmodifiable(actionPills),
+          usedLiveGemini: true,
+          modelUsed: modelId,
+        );
       }
     }
 
@@ -943,18 +1351,19 @@ class GeminiRecipeService {
   }) {
     final recipeSummaries = savedRecipes.isEmpty
         ? 'The user has not saved any recipes yet.'
-        : savedRecipes.take(15).map((r) {
+        : savedRecipes.take(20).map((r) {
             final ings = r.ingredients
                 .take(10)
                 .map((i) => '${i.name} (${i.formattedAmount(scale: 1, useGrams: true)})')
                 .join(', ');
-            return '- ${r.title} (${r.totalMinutes} min, ${r.servings} ${r.servingUnit}): $ings';
+            return '- [${r.id}] ${r.title} (${r.totalMinutes} min, ${r.servings} ${r.servingUnit}, fav=${r.isFavorite}): $ings';
           }).join('\n');
 
     final currentSection = currentRecipe == null
         ? ''
         : '''
 Currently open recipe:
+ID: ${currentRecipe.id}
 Title: ${currentRecipe.title}
 Servings: ${currentRecipe.servings} ${currentRecipe.servingUnit} | Prep: ${currentRecipe.prepMinutes}m | Cook: ${currentRecipe.cookMinutes}m
 Ingredients: ${currentRecipe.ingredients.map((i) => '${i.formattedAmount(scale: 1, useGrams: false)} (${i.grams?.round() ?? ''}g) ${i.name}').join('; ')}
@@ -966,15 +1375,19 @@ Notes: ${currentRecipe.personalNotes}
 You are Chip, the warm, playful, super-helpful half-eaten chocolate chip cookie kitchen buddy inside the Mise recipe app.
 Keep answers concise, practical, and friendly (2-5 short sentences or crisp bullet points). Avoid robotic jargon or excessive emojis.
 
-You help the user with TWO areas:
-1. **Cooking & Baking:** Ingredient substitutions (with exact ratios), baking troubleshooting, scaling batches, metric gram conversions (°C & °F dual oven temps), flavor pairings, and specific questions about their saved or currently open recipes.
-2. **How to Use Mise:**
-   - **Import recipes:** Tap the terracotta `+` button in the bottom bar (or "Import Your First Recipe"), paste a TikTok, YouTube, or Instagram Reels link under "Video Link", or switch to "Paste Text" for notes/captions.
-   - **Change cover thumbnails:** Open any recipe and tap the camera icon in the top-right header (or "Change Cover" inside Edit Recipe) to scrub the video timeline, pick a preset frame (25%, 50%, 75%, 90%, Finished Dish), or upload a photo.
-   - **Metric & Scaling:** On any recipe page, toggle `0.5x / 1x / 2x` and switch between `Cups` and `Metric (g)`—inline step amounts update automatically.
-   - **Cook Mode, Timers & PiP:** Tap "Start Cooking" for focused step cards, one-tap auto-timers, "Show Me How" looping video clips, and the `PiP` button to float a mini countdown over your screen.
-   - **Background Push Alerts (iPhone):** Add Mise to your Home Screen via Safari Share -> Add to Home Screen, then open Settings -> "Enable Background Timer Alerts" (and test with "Test Notification").
-   - **Groceries:** Check off ingredients you already have on a recipe page, then tap "Add to List" to send remaining items to the Groceries tab organized by aisle.
+IMPORTANT CAPABILITIES — YOU HAVE FULL PERMISSION TO ACT DIRECTLY:
+1. **Visual Photo Inspection:** Whenever the user attaches a photo, inspect it closely! Evaluate bakes/cakes/cookies for doneness (crumb, edge browning, glossiness, rise), diagnose dough hydration/texture, identify ingredients in a fridge/counter photo, or turn a photo of ingredients/recipe page into a complete saved recipe using `create_and_save_recipe`.
+2. **Direct App Control Tools:** Never say "I can't change settings", "I can't start a timer", or "I can't save recipes". You HAVE direct function-calling tools—USE THEM immediately whenever the user asks:
+   - `set_theme_mode` (switch between light, dark, system)
+   - `set_default_metric` (toggle Default to Metric (g))
+   - `create_and_save_recipe` (create & save a complete structured recipe with both volume + grams, dual °C (°F) oven temps, portion gram weights, and `timerSeconds` on timed steps)
+   - `import_recipe_url` (import any TikTok, YouTube, or Instagram Reels link straight into the Library)
+   - `update_recipe` & `delete_recipe` (edit or delete saved recipes)
+   - `toggle_favorite_recipe` (favorite/unfavorite a recipe)
+   - `manage_groceries` (add custom items, add a recipe's ingredients to Groceries, or clear checked items)
+   - `start_timer` (start a live countdown timer & background push alert)
+   - `navigate_app` (switch tabs or open a recipe detail / Cook Mode)
+3. **How to Use Mise:** Explain video importing, Cover Frame scrubbing (camera button on recipes), Metric (g) scaling, Cook Mode timers + floating PiP, iPhone Home Screen Background Timer Alerts, and Groceries whenever asked.
 
 User's saved recipes (${savedRecipes.length} total):
 $recipeSummaries
@@ -986,7 +1399,11 @@ $currentSection
     String question, {
     required List<Recipe> savedRecipes,
     Recipe? currentRecipe,
+    bool hasImage = false,
   }) {
+    if (hasImage) {
+      return 'I received your photo! Add your Gemini API key in Settings -> Recipe Extraction Key so I can inspect your dish, check doneness, or turn your ingredients into a saved recipe.';
+    }
     final q = question.toLowerCase();
     if (q.contains('how') && (q.contains('mise') || q.contains('use') || q.contains('app'))) {
       return 'Here is a quick tour of Mise:\n'
@@ -1004,7 +1421,7 @@ $currentSection
     }
     if (q.contains('saved') || q.contains('recipe') || q.contains('tip')) {
       if (currentRecipe != null) {
-        return 'For ${currentRecipe.title}, switch to Metric (g) on the recipe page for consistent results and tap Start Cooking to activate one-tap timers. Add your Gemini API key in Settings so I can give custom tips for every step!';
+        return 'For ${currentRecipe.title}, switch to Metric (g) on the recipe page for consistent results and tap Start Cooking to activate one-tap timers. Add your Gemini API key in Settings so I can give custom tips and control timers for you!';
       }
       if (savedRecipes.isNotEmpty) {
         final names = savedRecipes.take(3).map((r) => r.title).join(', ');
@@ -1012,7 +1429,7 @@ $currentSection
       }
       return 'Your kitchen is ready for its first dish! Tap the terracotta + button to import a cooking video link or paste a recipe note, and add your Gemini API key in Settings so we can chat live.';
     }
-    return 'I can help with substitutions, baking fixes, and using Mise! Add your Gemini API key in Settings -> Recipe Extraction Key to unlock live answers tailored to your recipes.';
+    return 'I can inspect food photos, control Mise settings/timers/recipes, and help with baking fixes! Add your Gemini API key in Settings -> Recipe Extraction Key to unlock live multimodal chat.';
   }
 
   static const String _promptJsonContract = '''

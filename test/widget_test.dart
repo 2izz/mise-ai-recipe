@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,6 +18,7 @@ import 'package:mise_ai_recipe/services/local_storage_service.dart';
 import 'package:mise_ai_recipe/services/timer_manager.dart';
 import 'package:mise_ai_recipe/state/app_state.dart';
 import 'package:mise_ai_recipe/theme/app_theme.dart';
+import 'package:mise_ai_recipe/widgets/chip_assistant_sheet.dart';
 import 'package:mise_ai_recipe/widgets/cookie_mascot.dart';
 import 'package:mise_ai_recipe/widgets/inline_step_text.dart';
 import 'package:mise_ai_recipe/widgets/recipe_cover_art.dart';
@@ -932,6 +934,215 @@ Instructions:
           find.textContaining('Swap 1 cup buttermilk'),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'Ask Chip attaches photos as inlineData and executes Gemini Function Calling tools with confirmation pills',
+      (tester) async {
+        tester.view.physicalSize = const Size(430, 932);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final capturedRequests = <Map<String, dynamic>>[];
+        var generateTurn = 0;
+
+        final mockClient = MockClient((request) async {
+          final url = request.url.toString();
+          if (url.contains('/v1beta/models?')) {
+            return http.Response(
+              jsonEncode({
+                'models': [
+                  {
+                    'name': 'models/gemini-3.5-flash-lite',
+                    'supportedGenerationMethods': ['generateContent'],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+
+          if (url.contains('gemini-3.5-flash-lite:generateContent')) {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            capturedRequests.add(body);
+            generateTurn++;
+
+            // Turn 1: Gemini returns 3 parallel function calls (theme, create recipe, start timer)
+            if (generateTurn == 1) {
+              return http.Response(
+                jsonEncode({
+                  'candidates': [
+                    {
+                      'finishReason': 'STOP',
+                      'content': {
+                        'role': 'model',
+                        'parts': [
+                          {
+                            'functionCall': {
+                              'name': 'set_theme_mode',
+                              'args': {'mode': 'dark'},
+                            },
+                          },
+                          {
+                            'functionCall': {
+                              'name': 'create_and_save_recipe',
+                              'args': {
+                                'title': 'Classic Vanilla Cake',
+                                'description': 'Fluffy sponge cake inspired by your photo.',
+                                'prepMinutes': 15,
+                                'cookMinutes': 25,
+                                'yieldText': '8 slices',
+                                'difficulty': 'easy',
+                                'tags': ['Baking', 'Desserts'],
+                                'ingredients': [
+                                  {
+                                    'name': 'All-purpose flour',
+                                    'quantity': 2,
+                                    'unit': 'cups',
+                                    'grams': 240,
+                                    'aisle': 'Baking',
+                                  },
+                                ],
+                                'steps': [
+                                  {
+                                    'title': 'Bake Cake',
+                                    'instruction': 'Bake at 175°C (350°F) for 25 minutes.',
+                                    'timerSeconds': 1500,
+                                  },
+                                ],
+                              },
+                            },
+                          },
+                          {
+                            'functionCall': {
+                              'name': 'start_timer',
+                              'args': {
+                                'label': 'Bake Cake',
+                                'durationSeconds': 720,
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+
+            // Turn 2: Gemini receives functionResponse parts and replies warmly
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'finishReason': 'STOP',
+                    'content': {
+                      'role': 'model',
+                      'parts': [
+                        {
+                          'text':
+                              'Your sponge looks golden and springy! I switched to Dark Mode, saved Classic Vanilla Cake, and started your 12-minute timer.',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+
+          return http.Response('not found', 404);
+        });
+
+        final appState = AppState(
+          geminiService: GeminiRecipeService(
+            client: mockClient,
+            retryDelay: Duration.zero,
+          ),
+        );
+        await tester.runAsync(() async {
+          await appState.initialize();
+          await appState.setGeminiApiKey('TEST_TOOL_KEY');
+        });
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MiseAiRecipeApp(
+            appState: appState,
+            showSplashOnStart: false,
+            enableAmbientAnimations: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Open Ask Chip with a mocked photo picker returning a 1x1 PNG
+        final hostContext = tester.element(find.byKey(const Key('peeking_chip_button')));
+        unawaited(
+          showChipAssistantSheet(
+            hostContext,
+            photoPickerOverride: (_) async =>
+                Uint8List.fromList(_FakeHttpClient.transparentPng),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Attach a photo -> verify removable preview chip appears
+        await tester.tap(find.byKey(const Key('chip_attach_photo_button')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('chip_photo_preview_chip')), findsOneWidget);
+
+        // Type prompt and send
+        await tester.enterText(
+          find.byKey(const Key('chip_chat_input')),
+          'Is this cake done? Switch to dark mode, save a vanilla cake recipe, and set a 12 minute timer.',
+        );
+        await tester.tap(find.byKey(const Key('chip_send_button')));
+        await tester.pumpAndSettle();
+
+        // Verify multimodal inlineData + tools declarations were sent on Turn 1
+        expect(capturedRequests, hasLength(2));
+        final firstReq = capturedRequests.first;
+        expect(firstReq['tools'], isA<List<dynamic>>());
+        final toolsList = (firstReq['tools'] as List).first as Map<String, dynamic>;
+        final decls = toolsList['functionDeclarations'] as List;
+        expect(decls.length, 10);
+
+        final firstUserTurn = (firstReq['contents'] as List).last as Map<String, dynamic>;
+        final firstParts = firstUserTurn['parts'] as List;
+        expect(
+          firstParts.any((p) => p is Map && p['inlineData'] is Map),
+          isTrue,
+        );
+
+        // Verify Turn 2 sent functionResponse parts back to Gemini
+        final secondReq = capturedRequests[1];
+        final secondContents = secondReq['contents'] as List;
+        final fnRespTurn = secondContents.last as Map<String, dynamic>;
+        final fnRespParts = fnRespTurn['parts'] as List;
+        expect(fnRespParts.length, 3);
+        expect((fnRespParts.first as Map)['functionResponse'], isA<Map<String, dynamic>>());
+
+        // Verify live AppState side effects executed
+        expect(appState.themeMode, ThemeMode.dark);
+        expect(appState.recipes.any((r) => r.title == 'Classic Vanilla Cake'), isTrue);
+        expect(appState.timerManager.timers.length, 1);
+        expect(appState.timerManager.timers.first.totalSeconds, 720);
+
+        // Verify confirmation pills & Chip's reply rendered in chat bubble
+        expect(find.text('Switched to Dark Mode'), findsOneWidget);
+        expect(find.text('Saved "Classic Vanilla Cake" to Recipes'), findsOneWidget);
+        expect(find.text('Started 12:00 Timer'), findsOneWidget);
+        expect(find.textContaining('Your sponge looks golden'), findsOneWidget);
+
+        // Dismiss timer so test tears down cleanly
+        for (final t in List.of(appState.timerManager.timers)) {
+          appState.timerManager.dismissTimer(t.id);
+        }
+        await tester.pump();
       },
     );
   });

@@ -25,7 +25,8 @@ class AppState extends ChangeNotifier {
   bool _defaultUseGrams = false;
   bool _isInitialized = false;
 
-  // Library UI filter state
+  // Library UI filter & navigation state
+  int _activeTabIndex = 0;
   String _searchQuery = '';
   String _selectedCategory = 'All';
   bool _isGridView = true;
@@ -55,6 +56,7 @@ class AppState extends ChangeNotifier {
   bool get hasGeminiKey => geminiService.resolveApiKey(_geminiApiKey).isNotEmpty;
   bool get defaultUseGrams => _defaultUseGrams;
 
+  int get activeTabIndex => _activeTabIndex;
   String get searchQuery => _searchQuery;
   String get selectedCategory => _selectedCategory;
   bool get isGridView => _isGridView;
@@ -144,6 +146,13 @@ class AppState extends ChangeNotifier {
       if (r.id == id) return r;
     }
     return null;
+  }
+
+  void setActiveTabIndex(int index) {
+    final clamped = index.clamp(0, 3);
+    if (_activeTabIndex == clamped) return;
+    _activeTabIndex = clamped;
+    notifyListeners();
   }
 
   void setSearchQuery(String query) {
