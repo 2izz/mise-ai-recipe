@@ -1,18 +1,27 @@
-"""FastAPI video recipe extractor backend for Mise AI (yt-dlp + Gemini API)."""
+"""FastAPI video recipe extractor & HTTP Range streaming backend for Mise AI."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 import os
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import yt_dlp
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from extractor import VideoBlockedError, extract_video_data
+from extractor import (
+    VideoBlockedError,
+    download_video_to_cache,
+    extract_video_data,
+    get_cached_video_path,
+)
 from gemini_client import extract_recipe_with_gemini
 
 logging.basicConfig(level=logging.INFO)
@@ -20,8 +29,12 @@ logger = logging.getLogger("mise_ai.backend")
 
 app = FastAPI(
     title="Mise AI Video Recipe Extractor",
-    version="1.1.0",
-    description="Extracts metadata and captions from public TikTok, YouTube, and Instagram Reels via yt-dlp and structures recipes with auto-discovered Gemini Flash models.",
+    version="1.2.0",
+    description=(
+        "Extracts video metadata, captions, and cached MP4 streams via yt-dlp, "
+        "matches step timestamps visually with Gemini Flash, and serves HTTP Range "
+        "streams at GET /video-stream for Safari & Chrome looping clips."
+    ),
 )
 
 app.add_middleware(
@@ -34,6 +47,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Accept-Ranges", "Content-Range", "Content-Length", "Content-Type"],
 )
 
 
@@ -47,6 +61,7 @@ class ExtractVideoMetadata(BaseModel):
     durationSeconds: int
     hasSubtitles: bool
     hasDescription: bool
+    hasVideoStream: bool = False
     modelUsed: str
     warnings: list[str] = Field(default_factory=list)
     extractorNote: str
@@ -67,6 +82,108 @@ async def health() -> dict[str, Any]:
     }
 
 
+def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 262144) -> Iterator[bytes]:
+    with path.open("rb") as f:
+        f.seek(start)
+        remaining = (end - start) + 1
+        while remaining > 0:
+            chunk = f.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+def _parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | None:
+    """Parses HTTP Range header like 'bytes=0-1023' or 'bytes=500-'."""
+    if not range_header or not range_header.lower().startswith("bytes="):
+        return None
+    spec = range_header[6:].split(",")[0].strip()
+    if "-" not in spec:
+        return None
+    start_s, end_s = spec.split("-", 1)
+    try:
+        if start_s == "":
+            # Suffix range: bytes=-500
+            suffix = int(end_s)
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else file_size - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= file_size or end < start:
+        return None
+    return start, min(end, file_size - 1)
+
+
+@app.get("/video-stream")
+async def video_stream(
+    request: Request,
+    url: str = Query(..., min_length=8, description="Source video URL to stream"),
+) -> StreamingResponse:
+    """Streams a cached MP4 with full HTTP 206 Range support for Safari <video> seeking & looping."""
+    clean_url = url.strip()
+    if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Invalid video URL.")
+
+    video_path = get_cached_video_path(clean_url)
+    if video_path is None:
+        try:
+            video_path = await asyncio.to_thread(download_video_to_cache, clean_url)
+        except VideoBlockedError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Video stream unavailable: {exc}") from exc
+
+    file_size = video_path.stat().st_size
+    if file_size <= 0:
+        raise HTTPException(status_code=404, detail="Cached video file is empty.")
+
+    content_type = mimetypes.guess_type(str(video_path))[0] or "video/mp4"
+    range_header = request.headers.get("range") or request.headers.get("Range")
+
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=3600",
+        "Access-Control-Allow-Origin": "*",
+    }
+
+    if range_header:
+        parsed = _parse_range_header(range_header, file_size)
+        if parsed is None:
+            raise HTTPException(
+                status_code=416,
+                detail="Requested Range Not Satisfiable",
+                headers={"Content-Range": f"bytes */{file_size}"},
+            )
+        start, end = parsed
+        content_length = (end - start) + 1
+        headers = {
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(content_length),
+        }
+        return StreamingResponse(
+            _iter_file_range(video_path, start, end),
+            status_code=206,
+            media_type=content_type,
+            headers=headers,
+        )
+
+    headers = {
+        **base_headers,
+        "Content-Length": str(file_size),
+    }
+    return StreamingResponse(
+        _iter_file_range(video_path, 0, file_size - 1),
+        status_code=200,
+        media_type=content_type,
+        headers=headers,
+    )
+
+
 @app.post("/extract-video", response_model=ExtractVideoResponse)
 async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
     url = payload.url.strip()
@@ -83,9 +200,8 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             detail="Gemini API key is required. Add your key in the app Settings tab or set GEMINI_API_KEY on the backend.",
         )
 
-    # Lightweight metadata + subtitle fetch via yt-dlp (no heavy video download)
     try:
-        video_data = await asyncio.to_thread(extract_video_data, url)
+        video_data = await asyncio.to_thread(extract_video_data, url, True)
     except VideoBlockedError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
@@ -101,7 +217,7 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             ),
         ) from exc
 
-    if not video_data.has_usable_text():
+    if not video_data.has_usable_text() and video_data.video_file_path is None:
         raise HTTPException(
             status_code=422,
             detail=(
@@ -110,7 +226,6 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             ),
         )
 
-    # Call Gemini with model auto-discovery & fallback retries
     try:
         recipe_json, model_used = await extract_recipe_with_gemini(video_data, api_key)
     except ValueError as exc:
@@ -123,6 +238,8 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
         ) from exc
 
     sources_used = []
+    if video_data.video_file_path is not None:
+        sources_used.append("visual video")
     if video_data.timestamped_subtitles:
         sources_used.append("subtitles")
     if video_data.description:
@@ -138,6 +255,7 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             durationSeconds=video_data.duration_seconds,
             hasSubtitles=bool(video_data.timestamped_subtitles),
             hasDescription=bool(video_data.description),
+            hasVideoStream=video_data.video_file_path is not None,
             modelUsed=model_used,
             warnings=video_data.warnings,
             extractorNote=f"Extracted via yt-dlp ({source_summary}) & {model_used}!",

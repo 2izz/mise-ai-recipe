@@ -353,22 +353,61 @@ class RecipeStep {
       };
 
   factory RecipeStep.fromJson(Map<String, dynamic> json) {
+    final stepId = (json['id'] ?? '').toString();
+    final stepTitle = (json['title'] ?? '').toString();
+    final stepInstruction = (json['instruction'] ?? '').toString();
+
+    var parsedTimers = (json['timers'] as List<dynamic>? ?? [])
+        .map((e) => StepTimerConfig.fromJson(Map<String, dynamic>.from(e as Map)))
+        .where((t) => t.durationSeconds >= 10)
+        .toList();
+
+    // Honor single `timerSeconds` field if provided without `timers` array
+    if (parsedTimers.isEmpty && json['timerSeconds'] is num) {
+      final ts = (json['timerSeconds'] as num).toInt();
+      if (ts >= 10) {
+        parsedTimers = [
+          StepTimerConfig(
+            id: '${stepId}_t0',
+            label: stepTitle.isNotEmpty ? stepTitle : 'Step Timer',
+            durationSeconds: ts,
+            triggerCue: 'AI timer',
+          ),
+        ];
+      }
+    }
+
+    // Regex fallback so no timed step ever lacks a tappable timer pill
+    if (parsedTimers.isEmpty) {
+      parsedTimers = detectStepTimersInText(
+        '$stepTitle. $stepInstruction',
+        stepId.isEmpty ? 'step' : stepId,
+      );
+    }
+
     return RecipeStep(
-      id: (json['id'] ?? '').toString(),
+      id: stepId,
       stepNumber: (json['stepNumber'] is num)
           ? (json['stepNumber'] as num).toInt()
           : int.tryParse('${json['stepNumber']}') ?? 1,
-      title: (json['title'] ?? '').toString(),
-      instruction: (json['instruction'] ?? '').toString(),
+      title: stepTitle,
+      instruction: stepInstruction,
       timestamp: json['timestamp'] is Map
           ? VideoTimestampClip.fromJson(
               Map<String, dynamic>.from(json['timestamp'] as Map),
             )
           : null,
-      timers: (json['timers'] as List<dynamic>? ?? [])
-          .map((e) => StepTimerConfig.fromJson(Map<String, dynamic>.from(e as Map)))
-          .toList(),
+      timers: parsedTimers,
       chefTip: json['chefTip']?.toString(),
+    );
+  }
+
+  /// Always returns explicit timers OR regex-detected timers from step text.
+  List<StepTimerConfig> get effectiveTimers {
+    if (timers.isNotEmpty) return timers;
+    return detectStepTimersInText(
+      '$title. $instruction',
+      id.isEmpty ? 'step_$stepNumber' : id,
     );
   }
 }
@@ -631,4 +670,79 @@ String formatTimerDuration(int totalSeconds) {
     return '$hours:${mins.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
   }
   return '${mins.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
+}
+
+int _unitToSeconds(String unit) {
+  final u = unit.toLowerCase().trim();
+  if (u.startsWith('h')) return 3600;
+  if (u.startsWith('m')) return 60;
+  return 1;
+}
+
+String _inferStepTimerLabel(String text, int matchStart) {
+  final windowStart = math.max(0, matchStart - 40);
+  final snippet = text.substring(windowStart, matchStart).toLowerCase();
+  if (snippet.contains('bake')) return 'Bake';
+  if (snippet.contains('simmer')) return 'Simmer';
+  if (snippet.contains('rest')) return 'Rest';
+  if (snippet.contains('cool')) return 'Cool';
+  if (snippet.contains('chill') || snippet.contains('fridge')) return 'Chill';
+  if (snippet.contains('freeze')) return 'Freeze';
+  if (snippet.contains('fry') || snippet.contains('crisp')) return 'Fry';
+  if (snippet.contains('sear')) return 'Sear';
+  if (snippet.contains('boil')) return 'Boil';
+  if (snippet.contains('roast')) return 'Roast';
+  if (snippet.contains('marinat')) return 'Marinate';
+  if (snippet.contains('whip') || snippet.contains('cream')) return 'Whip';
+  if (snippet.contains('saut')) return 'Sauté';
+  return 'Step Timer';
+}
+
+/// Regex fallback that parses single durations, hyphenated ranges
+/// (`10-12 minutes` -> 660 sec), and mixed-unit ranges
+/// (`30 minutes - 1 hour` -> 1800 sec) so no timed step ever lacks a timer pill.
+List<StepTimerConfig> detectStepTimersInText(String text, String idPrefix) {
+  const unitPat = r'(?:hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec)';
+  final regex = RegExp(
+    '(\\d+(?:\\.\\d+)?)\\s*($unitPat)\\s*(?:[-–—]|to)\\s*(\\d+(?:\\.\\d+)?)\\s*($unitPat)\\b'
+    '|(\\d+(?:\\.\\d+)?)\\s*(?:[-–—]|to)\\s*(\\d+(?:\\.\\d+)?)\\s*($unitPat)\\b'
+    '|(\\d+(?:\\.\\d+)?)\\s*($unitPat)\\b',
+    caseSensitive: false,
+  );
+
+  final timers = <StepTimerConfig>[];
+  final seenSeconds = <int>{};
+  var idx = 0;
+
+  for (final m in regex.allMatches(text)) {
+    var seconds = 0;
+    if (m.group(1) != null && m.group(2) != null) {
+      // Mixed-unit range (e.g. "30 minutes - 1 hour" -> 1800s safe lower bound)
+      final firstVal = double.tryParse(m.group(1)!) ?? 0;
+      seconds = (firstVal * _unitToSeconds(m.group(2)!)).round();
+    } else if (m.group(5) != null && m.group(6) != null && m.group(7) != null) {
+      // Same-unit range (e.g. "10-12 minutes" -> 11 min = 660s)
+      final lo = double.tryParse(m.group(5)!) ?? 0;
+      final hi = double.tryParse(m.group(6)!) ?? 0;
+      final avg = (lo + hi) / 2.0;
+      seconds = (avg * _unitToSeconds(m.group(7)!)).round();
+    } else if (m.group(8) != null && m.group(9) != null) {
+      final val = double.tryParse(m.group(8)!) ?? 0;
+      seconds = (val * _unitToSeconds(m.group(9)!)).round();
+    }
+
+    if (seconds < 10 || seenSeconds.contains(seconds)) continue;
+    seenSeconds.add(seconds);
+
+    timers.add(
+      StepTimerConfig(
+        id: '${idPrefix}_t$idx',
+        label: _inferStepTimerLabel(text, m.start),
+        durationSeconds: seconds,
+        triggerCue: 'Detected "${m.group(0)!.trim()}"',
+      ),
+    );
+    idx++;
+  }
+  return timers;
 }

@@ -5,6 +5,7 @@ import '../models/recipe.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/bouncy_tap.dart';
+import '../widgets/delete_recipe_dialog.dart';
 import '../widgets/kawaii_doodles.dart';
 import '../widgets/kawaii_pot_mascot.dart';
 import '../widgets/recipe_cover_art.dart';
@@ -430,6 +431,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   heroTag: _heroTagFor(recipes[index].id),
                   onTap: () => _openRecipe(context, recipes[index]),
                   onToggleFavorite: () => app.toggleFavorite(recipes[index].id),
+                  onDelete: () =>
+                      confirmAndDeleteRecipe(context, recipes[index]),
                 ),
                 childCount: recipes.length,
               ),
@@ -446,6 +449,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 heroTag: _heroTagFor(recipes[index].id),
                 onTap: () => _openRecipe(context, recipes[index]),
                 onToggleFavorite: () => app.toggleFavorite(recipes[index].id),
+                onDelete: () =>
+                    confirmAndDeleteRecipe(context, recipes[index]),
               ),
             ),
           ),
@@ -459,12 +464,14 @@ class _BentoRecipeCard extends StatelessWidget {
   final String heroTag;
   final VoidCallback onTap;
   final VoidCallback onToggleFavorite;
+  final VoidCallback onDelete;
 
   const _BentoRecipeCard({
     required this.recipe,
     required this.heroTag,
     required this.onTap,
     required this.onToggleFavorite,
+    required this.onDelete,
   });
 
   @override
@@ -566,38 +573,66 @@ class _BentoRecipeCard extends StatelessWidget {
                           ],
                         ),
                       ),
-                      // Bottom-left cozy prep time pill
+                      // Bottom row: cozy prep time pill + Delete button
                       Positioned(
                         left: 8,
+                        right: 6,
                         bottom: 8,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AppTheme.butter,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.schedule_rounded,
-                                size: 11.5,
-                                color: AppTheme.butterInk,
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3.5,
                               ),
-                              const SizedBox(width: 3),
-                              Text(
-                                '${recipe.totalMinutes}m',
-                                style: const TextStyle(
-                                  color: AppTheme.butterInk,
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w800,
+                              decoration: BoxDecoration(
+                                color: AppTheme.butter,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.schedule_rounded,
+                                    size: 11.5,
+                                    color: AppTheme.butterInk,
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    '${recipe.totalMinutes}m',
+                                    style: const TextStyle(
+                                      color: AppTheme.butterInk,
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const Spacer(),
+                            Tooltip(
+                              message: 'Delete Recipe',
+                              child: GestureDetector(
+                                onTap: () {
+                                  HapticFeedback.lightImpact();
+                                  onDelete();
+                                },
+                                child: Container(
+                                  width: 28,
+                                  height: 28,
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.56),
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: const Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 15,
+                                    color: Colors.white,
+                                  ),
                                 ),
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
@@ -658,12 +693,14 @@ class _BentoListCard extends StatelessWidget {
   final String heroTag;
   final VoidCallback onTap;
   final VoidCallback onToggleFavorite;
+  final VoidCallback onDelete;
 
   const _BentoListCard({
     required this.recipe,
     required this.heroTag,
     required this.onTap,
     required this.onToggleFavorite,
+    required this.onDelete,
   });
 
   @override
@@ -732,6 +769,22 @@ class _BentoListCard extends StatelessWidget {
                                 ? AppTheme.coral
                                 : theme.colorScheme.onSurface
                                     .withValues(alpha: 0.38),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Tooltip(
+                          message: 'Delete Recipe',
+                          child: GestureDetector(
+                            onTap: () {
+                              HapticFeedback.lightImpact();
+                              onDelete();
+                            },
+                            child: Icon(
+                              Icons.delete_outline_rounded,
+                              size: 20,
+                              color: theme.colorScheme.onSurface
+                                  .withValues(alpha: 0.45),
+                            ),
                           ),
                         ),
                       ],

@@ -1,23 +1,15 @@
-"""Resilient Gemini API client with model auto-discovery & automatic fallback retries.
-
-- Discovers active `flash` models supporting `generateContent` via
-  `GET /v1beta/models` (starting with `gemini-3.5-flash-lite` and falling back
-  across other active `flash` models).
-- Retries up to 2 times (2-second backoff) on HTTP 503, 429, or timeouts before
-  switching to the next fallback model.
-- Uses clean JSON-mode payloads (`responseMimeType: "application/json"`,
-  `maxOutputTokens: 4096`, NO `thinkingConfig`, NO strict `responseSchema`).
-- Parses multi-part responses safely by skipping `thought: true` parts,
-  stripping ```json fences, and validating non-empty `title`, `ingredients`,
-  and `steps`.
+"""Resilient Gemini API client with model auto-discovery, visual timestamp matching,
+automatic fallback retries, range-aware timer detection, and detailed portioning rules.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -28,6 +20,8 @@ from extractor import ExtractedVideoData, format_mmss
 logger = logging.getLogger("mise_ai.gemini")
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+INLINE_VIDEO_LIMIT_BYTES = 10 * 1024 * 1024
 
 DEFAULT_FLASH_FALLBACKS: list[str] = [
     "gemini-3.5-flash-lite",
@@ -51,7 +45,6 @@ EXCLUDED_MODEL_SUBSTRINGS = (
     "imagen",
 )
 
-# Short-lived in-memory cache of discovered flash models per API key hash
 _MODEL_CACHE: dict[str, tuple[float, list[str]]] = {}
 _MODEL_CACHE_TTL_SECONDS = 600.0
 
@@ -59,55 +52,78 @@ RECIPE_JSON_PROMPT_CONTRACT = """Return ONLY a valid JSON object (no markdown fe
 {
   "title": "Descriptive Dish Name",
   "subtitle": "Appetizing one-sentence summary",
-  "coverEmoji": "🍳",
-  "prepMinutes": 10,
-  "cookMinutes": 15,
+  "coverEmoji": "🍪",
+  "prepMinutes": 15,
+  "cookMinutes": 12,
   "difficulty": "easy",
-  "servings": 2,
-  "servingUnit": "servings",
-  "categories": ["Quick Meals", "Chicken"],
-  "personalNotes": "Helpful serving or storage note",
+  "servings": 6,
+  "servingUnit": "cookies",
+  "categories": ["Baking", "Desserts"],
+  "personalNotes": "Makes 5-6 large bakery-style cookies (~630g total dough, ~105g per cookie ball).",
   "ingredients": [
     {
-      "name": "Boneless chicken thighs",
+      "name": "Chocolate chips",
       "quantity": 1,
-      "unit": "lb",
-      "grams": 454,
-      "aisle": "Meat & Seafood",
-      "prepNote": "cut into bite-sized pieces",
+      "unit": "cup",
+      "grams": 170,
+      "aisle": "Baking",
+      "prepNote": "semi-sweet or dark",
       "substitutions": [
-        { "name": "Chicken breast", "ratio": "1:1", "note": "Cook 1 minute less." }
+        { "name": "Chopped dark chocolate bar", "ratio": "1:1", "note": "Melts into gooey puddles." }
       ]
     }
   ],
   "steps": [
     {
       "stepNumber": 1,
-      "title": "Short Step Headline",
-      "instruction": "Cook {{amt:1|lb|454|chicken thighs}} for 6 minutes until golden.",
-      "chefTip": "Optional pro tip",
-      "timestampStartSeconds": 0,
-      "timestampEndSeconds": 15,
-      "timestampCaption": "Short clip label",
-      "visualCue": "Look for golden crisp edges",
+      "title": "Scoop & Portion Cookie Dough",
+      "instruction": "Makes 5–6 large cookies (~630g total dough). Scoop and weigh into ~105g per cookie ball and chill for 30 minutes - 1 hour.",
+      "chefTip": "Weighing each ball guarantees even baking.",
+      "timestampStartSeconds": 24,
+      "timestampEndSeconds": 39,
+      "timestampCaption": "Scooping and shaping ~105g dough balls",
+      "visualCue": "Tall, craggy mounds spaced 2 inches apart",
+      "timerSeconds": 1800,
       "timers": [
-        { "label": "Cook Chicken", "durationSeconds": 360, "triggerCue": "6 minutes" }
+        { "label": "Chill Dough", "durationSeconds": 1800, "triggerCue": "30 minutes - 1 hour" }
+      ]
+    },
+    {
+      "stepNumber": 2,
+      "title": "Bake Until Golden Edges",
+      "instruction": "Bake at 185°C (365°F) for 10-12 minutes until rims are deep golden and centers look softly set.",
+      "chefTip": "Pull slightly early; cookies finish setting on the hot tray.",
+      "timestampStartSeconds": 40,
+      "timestampEndSeconds": 54,
+      "timestampCaption": "Baking at 185°C (365°F) until golden",
+      "visualCue": "Set caramelized edges with slightly glossy centers",
+      "timerSeconds": 660,
+      "timers": [
+        { "label": "Bake Cookies", "durationSeconds": 660, "triggerCue": "10-12 minutes" }
       ]
     }
   ]
 }
 
-Strict requirements:
-- `title`, `ingredients` (at least 1 item), and `steps` (at least 1 item) MUST be non-empty.
-- `difficulty` must be one of: "easy", "medium", or "hard".
-- Every ingredient must include numeric `quantity`, `unit`, accurate `grams` equivalent, and `aisle` (Produce, Meat & Seafood, Dairy, Baking, Pantry, International, or Spices).
-- Wrap inline ingredient amounts inside step `instruction` using: `{{amt:<number>|<unit>|<grams>|<short ingredient label>}}`.
-- Detect any waiting, resting, chilling, marinating, simmering, searing, boiling, frying, or baking durations in steps and emit entries in `timers` (seconds).
+Strict Culinary & Formatting Rules:
+1. `title`, `ingredients` (at least 1 item), and `steps` (at least 1 item) MUST be non-empty.
+2. `difficulty` must be one of: "easy", "medium", or "hard".
+3. Normalize ingredient typos and awkward phrasing (for example, if a caption says "chocolate chip cookies" in the ingredient list when it means "chocolate chips", write "Chocolate chips"; expand "ap flour" to "All-purpose flour", "choc chips" to "Chocolate chips").
+4. Every ingredient MUST include numeric `quantity`, `unit`, accurate `grams` equivalent, and `aisle` (Produce, Meat & Seafood, Dairy, Baking, Pantry, International, or Spices).
+5. Wrap inline ingredient amounts inside step `instruction` using: `{{amt:<number>|<unit>|<grams>|<short ingredient label>}}`.
+6. **Detailed Portioning & Gram Weights:** For any shaping, scooping, rolling, or portioning step (cookies, meatballs, dough balls, muffins, patties, etc.), ALWAYS state:
+   - Exact yield (e.g., `Makes 5–6 large cookies`),
+   - Total dough/mixture weight in grams (sum of all ingredient grams), AND
+   - Exact gram weight per piece/ball (e.g., `~105g per cookie ball`).
+7. **Dual Oven & Cooking Temperatures:** Format EVERY oven, air-fryer, or frying temperature in BOTH Celsius and Fahrenheit, e.g., `185°C (365°F)` or `175°C (350°F)`.
+8. **Timers on EVERY Timed Step:** Whenever a step mentions ANY duration (baking, resting, chilling, marinating, simmering, searing, boiling, frying, whipping), ALWAYS populate BOTH `timerSeconds` (integer seconds) AND `timers`:
+   - For same-unit ranges like `10-12 minutes`, use the midpoint (`11 min` -> `660` sec).
+   - For mixed-unit ranges like `30 minutes - 1 hour`, use the safe lower bound (`30 min` -> `1800` sec).
+9. **Visual Timestamp Matching:** When a video is attached, WATCH the video frames carefully and align each step's `timestampStartSeconds` and `timestampEndSeconds` to the EXACT on-screen moment that specific action happens (e.g., creaming butter & sugar vs. folding dry ingredients vs. scooping vs. baking). Never guess evenly spaced timestamps if the video shows the actual timing!
 """
 
 
 def _rank_flash_model(model_id: str) -> tuple[int, str]:
-    """Ranks preferred flash models starting with gemini-3.5-flash-lite."""
     preferred_order = [
         "gemini-3.5-flash-lite",
         "gemini-3.5-flash",
@@ -171,7 +187,6 @@ async def discover_flash_models(
 
     if discovered:
         discovered.sort(key=_rank_flash_model)
-        # Ensure gemini-3.5-flash-lite is always tried first if present or configured
         ordered = discovered[:6]
     else:
         ordered = list(DEFAULT_FLASH_FALLBACKS)
@@ -184,25 +199,115 @@ def clear_model_cache() -> None:
     _MODEL_CACHE.clear()
 
 
-def build_video_extraction_prompt(video: ExtractedVideoData) -> str:
+def _unit_to_seconds(unit: str) -> int:
+    u = unit.lower().strip()
+    if u.startswith("h"):
+        return 3600
+    if u.startswith("m"):
+        return 60
+    return 1
+
+
+def _infer_timer_label(text: str, match_start: int) -> str:
+    snippet = text[max(0, match_start - 40) : match_start].lower()
+    for kw, label in (
+        ("bake", "Bake"),
+        ("simmer", "Simmer"),
+        ("rest", "Rest"),
+        ("cool", "Cool"),
+        ("chill", "Chill"),
+        ("fridge", "Chill"),
+        ("freeze", "Freeze"),
+        ("fry", "Fry"),
+        ("crisp", "Crisp"),
+        ("sear", "Sear"),
+        ("boil", "Boil"),
+        ("roast", "Roast"),
+        ("marinat", "Marinate"),
+        ("whip", "Whip"),
+        ("cream", "Cream"),
+        ("saut", "Sauté"),
+    ):
+        if kw in snippet:
+            return label
+    return "Step Timer"
+
+
+def detect_timers_in_text(text: str, id_prefix: str) -> list[dict[str, Any]]:
+    """Detects single durations, hyphenated ranges (10-12 minutes -> 660s), and
+    mixed-unit ranges (30 minutes - 1 hour -> 1800s) in step prose.
+    """
+    unit_pat = r"(?:hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec)"
+    # Matches:
+    # 1) Mixed-unit range: "30 minutes - 1 hour", "45 mins to 1 hr"
+    # 2) Same-unit range:  "10-12 minutes", "10–12 min", "3 to 5 minutes"
+    # 3) Single duration:  "15 minutes", "45 seconds", "1.5 hours"
+    pattern = re.compile(
+        rf"(\d+(?:\.\d+)?)\s*({unit_pat})\s*(?:[-–—]|to)\s*(\d+(?:\.\d+)?)\s*({unit_pat})\b"
+        rf"|(\d+(?:\.\d+)?)\s*(?:[-–—]|to)\s*(\d+(?:\.\d+)?)\s*({unit_pat})\b"
+        rf"|(\d+(?:\.\d+)?)\s*({unit_pat})\b",
+        re.IGNORECASE,
+    )
+
+    timers: list[dict[str, Any]] = []
+    seen_seconds: set[int] = set()
+    idx = 0
+    for m in pattern.finditer(text):
+        seconds = 0
+        if m.group(1) and m.group(2):
+            # Mixed-unit range (e.g. "30 minutes - 1 hour" -> 1800s safe lower bound)
+            seconds = round(float(m.group(1)) * _unit_to_seconds(m.group(2)))
+        elif m.group(5) and m.group(6) and m.group(7):
+            # Same-unit range (e.g. "10-12 minutes" -> 11 min = 660s)
+            lo = float(m.group(5))
+            hi = float(m.group(6))
+            avg = (lo + hi) / 2.0
+            seconds = round(avg * _unit_to_seconds(m.group(7)))
+        elif m.group(8) and m.group(9):
+            seconds = round(float(m.group(8)) * _unit_to_seconds(m.group(9)))
+
+        if seconds < 10 or seconds in seen_seconds:
+            continue
+        seen_seconds.add(seconds)
+        timers.append(
+            {
+                "id": f"{id_prefix}_t{idx}",
+                "label": _infer_timer_label(text, m.start()),
+                "durationSeconds": seconds,
+                "triggerCue": f'Detected "{m.group(0).strip()}"',
+            }
+        )
+        idx += 1
+
+    return timers
+
+
+def build_video_extraction_prompt(video: ExtractedVideoData, has_visual_video: bool) -> str:
     duration_hint = (
         f"{video.duration_seconds} seconds ({format_mmss(video.duration_seconds)})"
         if video.duration_seconds > 0
         else "unknown"
     )
     combined = video.combined_text()
+    visual_note = (
+        "IMPORTANT: The actual video file is attached! Visually watch every scene in the video "
+        "so that each step's `timestampStartSeconds` and `timestampEndSeconds` accurately match "
+        "the EXACT seconds that cooking action appears on screen (e.g., creaming butter/sugar vs. "
+        "folding chocolate chips vs. scooping dough vs. baking)."
+        if has_visual_video
+        else "Align each step's `timestampStartSeconds` and `timestampEndSeconds` to the subtitle cues and video duration."
+    )
     return f"""You are an expert culinary AI assistant extracting an exact, cookable structured recipe from a social media cooking video.
 
 Video Platform: {video.platform}
 Video URL: {video.url}
 Total Video Duration: {duration_hint}
+{visual_note}
 
 Extracted Video Metadata, Caption & Subtitles:
 \"\"\"
 {combined}
 \"\"\"
-
-Map each step to realistic sequential `timestampStartSeconds` and `timestampEndSeconds` matching the subtitles/duration (keeping all timestamps within video duration when known, with end > start).
 
 {RECIPE_JSON_PROMPT_CONTRACT}"""
 
@@ -227,7 +332,6 @@ def _strip_json_code_fences(text: str) -> str:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
-    # If text has leading/trailing prose around a JSON object, isolate the outermost object
     if cleaned and not cleaned.startswith("{"):
         start = cleaned.find("{")
         end = cleaned.rfind("}")
@@ -374,6 +478,9 @@ def normalize_to_flutter_recipe(
         if not isinstance(raw_step, dict):
             continue
 
+        step_title = str(raw_step.get("title", f"Step {idx + 1}")).strip()
+        instruction = str(raw_step.get("instruction", "")).strip()
+
         timestamp_obj: dict[str, Any] | None = None
         if video is not None:
             start_s = int(raw_step.get("timestampStartSeconds") or 0)
@@ -389,7 +496,7 @@ def normalize_to_flutter_recipe(
                 "endSeconds": end_s,
                 "caption": str(
                     raw_step.get("timestampCaption")
-                    or raw_step.get("title")
+                    or step_title
                     or f"Step {idx + 1} clip"
                 ).strip(),
                 "visualCue": str(
@@ -415,13 +522,34 @@ def normalize_to_flutter_recipe(
                     }
                 )
 
+        # Also honor top-level `timerSeconds` field if provided without `timers` array
+        if not timers and raw_step.get("timerSeconds") is not None:
+            try:
+                ts_val = int(raw_step["timerSeconds"])
+            except (TypeError, ValueError):
+                ts_val = 0
+            if ts_val >= 10:
+                timers.append(
+                    {
+                        "id": f"{recipe_id}_s{idx}_t0",
+                        "label": step_title or "Step Timer",
+                        "durationSeconds": ts_val,
+                        "triggerCue": "AI timer",
+                    }
+                )
+
+        # Regex fallback so NO timed step ever lacks a timer pill
+        if not timers:
+            timers = detect_timers_in_text(f"{step_title}. {instruction}", f"{recipe_id}_s{idx}")
+
         steps.append(
             {
                 "id": f"{recipe_id}_step_{idx + 1}",
                 "stepNumber": idx + 1,
-                "title": str(raw_step.get("title", f"Step {idx + 1}")).strip(),
-                "instruction": str(raw_step.get("instruction", "")).strip(),
+                "title": step_title,
+                "instruction": instruction,
                 "timestamp": timestamp_obj,
+                "timerSeconds": timers[0]["durationSeconds"] if timers else None,
                 "timers": timers,
                 "chefTip": str(raw_step.get("chefTip", "")).strip() or None,
             }
@@ -460,11 +588,54 @@ def normalize_to_flutter_recipe(
     }
 
 
+async def _upload_video_to_gemini_files(
+    client: httpx.AsyncClient,
+    api_key: str,
+    video_bytes: bytes,
+    mime_type: str = "video/mp4",
+) -> tuple[str, str]:
+    """Uploads a 10–26 MB video via Gemini Files API and waits until ACTIVE."""
+    headers = {
+        "x-goog-api-key": api_key,
+        "X-Goog-Upload-Protocol": "multipart",
+    }
+    metadata = {"file": {"display_name": "mise_recipe_video.mp4"}}
+    files = {
+        "metadata": (None, json.dumps(metadata), "application/json; charset=UTF-8"),
+        "file": ("video.mp4", video_bytes, mime_type),
+    }
+    resp = await client.post(GEMINI_UPLOAD_URL, headers=headers, files=files, timeout=90.0)
+    resp.raise_for_status()
+    payload = resp.json()
+    file_obj = payload.get("file") or payload
+    file_uri = str(file_obj["uri"])
+    file_name = str(file_obj.get("name", ""))
+
+    # Poll until Gemini finishes processing video frames (up to ~24s)
+    if file_name and str(file_obj.get("state", "")).upper() == "PROCESSING":
+        for _ in range(12):
+            await asyncio.sleep(2.0)
+            poll = await client.get(
+                f"{GEMINI_API_BASE}/{file_name}",
+                headers={"x-goog-api-key": api_key},
+                timeout=15.0,
+            )
+            if poll.status_code == 200:
+                state = str(poll.json().get("state", "")).upper()
+                if state == "ACTIVE":
+                    break
+                if state == "FAILED":
+                    raise RuntimeError("Gemini Files API failed to process video.")
+
+    return file_uri, file_name
+
+
 async def _generate_recipe_json_with_fallbacks(
     prompt: str,
     api_key: str,
     http_client: httpx.AsyncClient,
     *,
+    video_media_part: dict[str, Any] | None = None,
     retry_delay_seconds: float = 2.0,
     max_retries_per_model: int = 2,
 ) -> tuple[dict[str, Any], str]:
@@ -476,14 +647,20 @@ async def _generate_recipe_json_with_fallbacks(
     models = await discover_flash_models(clean_key, http_client)
     errors: list[str] = []
 
-    body = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 4096,
-            "responseMimeType": "application/json",
-        },
-    }
+    def make_body(include_video: bool) -> dict[str, Any]:
+        parts: list[dict[str, Any]] = []
+        if include_video and video_media_part is not None:
+            parts.append(video_media_part)
+        parts.append({"text": prompt})
+        return {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": 4096,
+                "responseMimeType": "application/json",
+            },
+        }
+
     headers = {
         "Content-Type": "application/json",
         "x-goog-api-key": clean_key,
@@ -491,13 +668,15 @@ async def _generate_recipe_json_with_fallbacks(
 
     for model_id in models:
         url = f"{GEMINI_API_BASE}/models/{model_id}:generateContent"
+        include_video = video_media_part is not None
+
         for attempt in range(max_retries_per_model + 1):
             try:
                 response = await http_client.post(
                     url,
                     headers=headers,
-                    json=body,
-                    timeout=60.0,
+                    json=make_body(include_video),
+                    timeout=90.0 if include_video else 60.0,
                 )
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 errors.append(f"{model_id} attempt {attempt + 1}: {type(exc).__name__}")
@@ -521,11 +700,13 @@ async def _generate_recipe_json_with_fallbacks(
                     continue
                 break
 
-            if status in (404, 400):
-                errors.append(f"{model_id} HTTP {status}: {response.text[:160]}")
-                break  # Switch immediately to next fallback model
+            # If a model rejects the video payload with HTTP 400, retry text-only once
+            if status == 400 and include_video:
+                errors.append(f"{model_id} video HTTP 400, retrying text-only")
+                include_video = False
+                continue
 
-            if status != 200:
+            if status in (404, 400) or status != 200:
                 errors.append(f"{model_id} HTTP {status}: {response.text[:160]}")
                 break
 
@@ -535,7 +716,7 @@ async def _generate_recipe_json_with_fallbacks(
                 return parsed, model_id
             except RuntimeError as exc:
                 errors.append(str(exc))
-                break  # Try next fallback model
+                break
 
     raise RuntimeError(
         "All Gemini flash models failed to return a valid recipe. "
@@ -550,21 +731,59 @@ async def extract_recipe_with_gemini(
     *,
     retry_delay_seconds: float = 2.0,
 ) -> tuple[dict[str, Any], str]:
-    """Extracts a structured recipe from yt-dlp video metadata & captions."""
-    if not video.has_usable_text():
-        raise ValueError("No readable video caption, description, or subtitles to send to Gemini.")
+    """Extracts a structured recipe using video frames (when cached) + captions/metadata."""
+    if not video.has_usable_text() and video.video_file_path is None:
+        raise ValueError("No readable video caption, description, or video file to send to Gemini.")
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=60.0)
+    client = http_client or httpx.AsyncClient(timeout=90.0)
+    uploaded_file_name = ""
+    media_part: dict[str, Any] | None = None
+
     try:
+        # Attach short cached video so Gemini visually aligns step start/end timestamps
+        if video.video_file_path is not None and video.video_file_path.is_file():
+            try:
+                video_bytes = video.video_file_path.read_bytes()
+                if 0 < len(video_bytes) <= INLINE_VIDEO_LIMIT_BYTES:
+                    media_part = {
+                        "inline_data": {
+                            "mime_type": "video/mp4",
+                            "data": base64.b64encode(video_bytes).decode("ascii"),
+                        }
+                    }
+                elif len(video_bytes) > INLINE_VIDEO_LIMIT_BYTES:
+                    file_uri, uploaded_file_name = await _upload_video_to_gemini_files(
+                        client, api_key.strip(), video_bytes, "video/mp4"
+                    )
+                    media_part = {
+                        "file_data": {
+                            "mime_type": "video/mp4",
+                            "file_uri": file_uri,
+                        }
+                    }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Video attachment skipped, falling back to text-only: %s", exc)
+                media_part = None
+
         parsed, model_used = await _generate_recipe_json_with_fallbacks(
-            build_video_extraction_prompt(video),
+            build_video_extraction_prompt(video, has_visual_video=media_part is not None),
             api_key,
             client,
+            video_media_part=media_part,
             retry_delay_seconds=retry_delay_seconds,
         )
         return normalize_to_flutter_recipe(parsed, video), model_used
     finally:
+        if uploaded_file_name:
+            try:
+                await client.delete(
+                    f"{GEMINI_API_BASE}/{uploaded_file_name}",
+                    headers={"x-goog-api-key": api_key.strip()},
+                    timeout=10.0,
+                )
+            except Exception:  # noqa: BLE001
+                pass
         if owns_client:
             await client.aclose()
 

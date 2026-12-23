@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from extractor import (
 )
 from gemini_client import (
     clear_model_cache,
+    detect_timers_in_text,
     extract_recipe_from_text_with_gemini,
     extract_recipe_with_gemini,
 )
@@ -312,3 +314,142 @@ def test_extract_video_endpoint_end_to_end() -> None:
     assert body["metadata"]["modelUsed"] == "gemini-2.5-flash"
     assert body["metadata"]["hasSubtitles"] is True
     assert body["metadata"]["hasDescription"] is True
+
+
+def test_detect_timers_in_text_handles_ranges_and_single_durations() -> None:
+    # Hyphenated minute range -> midpoint (10-12 min -> 11 min = 660s)
+    bake = detect_timers_in_text("Bake at 185°C (365°F) for 10-12 minutes until golden.", "s1")
+    assert len(bake) == 1
+    assert bake[0]["durationSeconds"] == 660
+    assert bake[0]["label"] == "Bake"
+
+    # Mixed-unit range -> minimum (30 minutes - 1 hour -> 1800s)
+    chill = detect_timers_in_text("Chill dough in fridge for 30 minutes - 1 hour before baking.", "s2")
+    assert len(chill) == 1
+    assert chill[0]["durationSeconds"] == 1800
+    assert chill[0]["label"] == "Chill"
+
+    # Single duration
+    simmer = detect_timers_in_text("Simmer gently for 4 minutes.", "s3")
+    assert len(simmer) == 1
+    assert simmer[0]["durationSeconds"] == 240
+
+
+def test_video_stream_endpoint_supports_http_range_206_and_200(tmp_path: Path) -> None:
+    fake_mp4 = tmp_path / "cached_clip.mp4"
+    payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    fake_mp4.write_bytes(payload)
+
+    with patch.object(backend_main, "get_cached_video_path", return_value=fake_mp4):
+        client = TestClient(backend_main.app)
+
+        # Full 200 OK
+        full = client.get("/video-stream", params={"url": "https://www.tiktok.com/@chef/video/1"})
+        assert full.status_code == 200
+        assert full.content == payload
+        assert full.headers.get("accept-ranges") == "bytes"
+
+        # Partial 206 Range request (required for iOS Safari <video> seeking)
+        partial = client.get(
+            "/video-stream",
+            params={"url": "https://www.tiktok.com/@chef/video/1"},
+            headers={"Range": "bytes=0-9"},
+        )
+        assert partial.status_code == 206
+        assert partial.content == b"0123456789"
+        assert partial.headers.get("content-range") == f"bytes 0-9/{len(payload)}"
+        assert partial.headers.get("content-length") == "10"
+
+        # Out-of-bounds range -> 416
+        bad_range = client.get(
+            "/video-stream",
+            params={"url": "https://www.tiktok.com/@chef/video/1"},
+            headers={"Range": "bytes=999-1200"},
+        )
+        assert bad_range.status_code == 416
+
+
+@pytest.mark.anyio
+async def test_gemini_attaches_inline_mp4_for_visual_timestamp_matching(tmp_path: Path) -> None:
+    fake_mp4 = tmp_path / "short.mp4"
+    fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 256)
+
+    captured_parts: list[dict[str, Any]] = []
+    sample_recipe = {
+        "title": "Brown Butter Cookies",
+        "subtitle": "Gooey bakery-style cookies",
+        "coverEmoji": "🍪",
+        "prepMinutes": 15,
+        "cookMinutes": 12,
+        "difficulty": "easy",
+        "servings": 6,
+        "servingUnit": "cookies",
+        "categories": ["Baking", "Desserts"],
+        "ingredients": [
+            {"name": "Chocolate chips", "quantity": 1, "unit": "cup", "grams": 170, "aisle": "Baking"}
+        ],
+        "steps": [
+            {
+                "stepNumber": 1,
+                "title": "Bake Cookies",
+                "instruction": "Bake at 185°C (365°F) for 10-12 minutes until golden edges form.",
+                "timestampStartSeconds": 24,
+                "timestampEndSeconds": 35,
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/v1beta/models?" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "models/gemini-3.5-flash-lite",
+                            "supportedGenerationMethods": ["generateContent"],
+                        }
+                    ]
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        captured_parts.extend(body["contents"][0]["parts"])
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": json.dumps(sample_recipe)}]},
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as mock_http:
+        video = ExtractedVideoData(
+            url="https://www.tiktok.com/@baker/video/777",
+            platform="tiktok",
+            title="Brown Butter Cookies",
+            creator="@baker",
+            description="Bake at 185C for 10-12 minutes. Makes 6 large cookies.",
+            thumbnail_url="https://example.com/cookies.jpg",
+            duration_seconds=42,
+            video_file_path=fake_mp4,
+        )
+        recipe, model_used = await extract_recipe_with_gemini(
+            video,
+            api_key="TEST_KEY",
+            http_client=mock_http,
+            retry_delay_seconds=0,
+        )
+
+    assert model_used == "gemini-3.5-flash-lite"
+    assert any(
+        p.get("inline_data", {}).get("mime_type") == "video/mp4"
+        for p in captured_parts
+    )
+    # Fallback regex auto-populated 660s timer for "10-12 minutes" even when Gemini omitted timers
+    assert recipe["steps"][0]["timers"][0]["durationSeconds"] == 660
+    assert recipe["steps"][0]["timerSeconds"] == 660

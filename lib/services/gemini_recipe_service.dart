@@ -769,6 +769,7 @@ Return ONLY a valid JSON object (no markdown fences, no commentary) with this ex
       "timestampEndSeconds": 15,
       "timestampCaption": "Short clip label",
       "visualCue": "Texture or color cue",
+      "timerSeconds": 300,
       "timers": [
         {"label": "Cook", "durationSeconds": 300, "triggerCue": "5 minutes"}
       ]
@@ -779,8 +780,11 @@ Strict rules:
 - `title`, `ingredients` (non-empty array), and `steps` (non-empty array) are required.
 - `difficulty` must be "easy", "medium", or "hard".
 - Compute accurate `grams` equivalents for every ingredient.
+- Normalize obvious ingredient typos or transcription mistakes (e.g. "chocolate chip cookies" listed as an ingredient -> "chocolate chips", "backing soda" -> "baking soda").
 - Wrap inline ingredient amounts in step `instruction` as `{{amt:<number>|<unit>|<grams>|<short label>}}`.
-- Detect any waiting, resting, chilling, simmering, searing, boiling, frying, or baking durations into `timers` (seconds).
+- Detailed portioning & gram weights: for any shaping, scooping, dividing, or dough-rolling step, ALWAYS include the exact yield (e.g. "Makes 5–6 large cookies"), total dough/batter weight in grams, and exact gram weight per portion/ball (e.g. "~105g per cookie ball").
+- Dual oven temperatures: format EVERY oven or baking temperature with BOTH Celsius and Fahrenheit, e.g. `185°C (365°F)`.
+- Timers on EVERY timed step: detect EVERY waiting, resting, chilling, simmering, searing, boiling, frying, or baking duration into BOTH `timerSeconds` (integer seconds, or null if no duration) and `timers`. For hyphenated ranges, convert cleanly: e.g. `10-12 minutes` -> `660` sec (midpoint), `30 minutes - 1 hour` -> `1800` sec (minimum).
 ''';
 
   String _buildVideoExtractionPrompt(ExtractedVideoContext ctx) {
@@ -861,7 +865,7 @@ $_promptJsonContract''';
         final tm = Map<String, dynamic>.from(rawTimers[t] as Map);
         final dur = (tm['durationSeconds'] is num)
             ? (tm['durationSeconds'] as num).toInt()
-            : 60;
+            : 0;
         if (dur > 0) {
           timers.add(
             StepTimerConfig(
@@ -874,12 +878,32 @@ $_promptJsonContract''';
         }
       }
 
+      final rawTimerSec = item['timerSeconds'];
+      if (timers.isEmpty && rawTimerSec is num && rawTimerSec.toInt() > 0) {
+        final dur = rawTimerSec.toInt();
+        timers.add(
+          StepTimerConfig(
+            id: '${recipeId}_s${i}_t0',
+            label: (item['title'] ?? 'Step Timer').toString(),
+            durationSeconds: dur,
+            triggerCue: 'Auto-detected (${dur >= 60 ? '${(dur / 60).round()} min' : '${dur}s'})',
+          ),
+        );
+      }
+
+      final instructionText = (item['instruction'] ?? '').toString();
+      if (timers.isEmpty) {
+        timers.addAll(
+          detectStepTimersInText(instructionText, '${recipeId}_s$i'),
+        );
+      }
+
       steps.add(
         RecipeStep(
           id: '${recipeId}_step_$i',
           stepNumber: i + 1,
           title: (item['title'] ?? 'Step ${i + 1}').toString(),
-          instruction: (item['instruction'] ?? '').toString(),
+          instruction: instructionText,
           timestamp: clip,
           timers: timers,
           chefTip: item['chefTip']?.toString(),
@@ -1339,59 +1363,10 @@ $_promptJsonContract''';
     );
   }
 
-  /// Auto-detects cooking durations in natural step prose (minutes/seconds/hours).
+  /// Auto-detects cooking durations in natural step prose, including hyphenated
+  /// and mixed-unit ranges (e.g. `10-12 minutes` -> 660s, `30 minutes - 1 hour` -> 1800s).
   static List<StepTimerConfig> detectTimersInText(String text, String idPrefix) {
-    final timers = <StepTimerConfig>[];
-    final regex = RegExp(
-      r'(\d+(?:\.\d+)?)\s*(?:to\s*\d+\s*)?(hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec)\b',
-      caseSensitive: false,
-    );
-    final matches = regex.allMatches(text);
-    var idx = 0;
-    for (final m in matches) {
-      final numVal = double.tryParse(m.group(1) ?? '') ?? 0;
-      final unit = (m.group(2) ?? '').toLowerCase();
-      if (numVal <= 0) continue;
-
-      int seconds;
-      if (unit.startsWith('h')) {
-        seconds = (numVal * 3600).round();
-      } else if (unit.startsWith('m')) {
-        seconds = (numVal * 60).round();
-      } else {
-        seconds = numVal.round();
-      }
-
-      if (seconds < 10) continue;
-
-      final label = _inferTimerLabel(text, m.start);
-      timers.add(
-        StepTimerConfig(
-          id: '${idPrefix}_t$idx',
-          label: label,
-          durationSeconds: seconds,
-          triggerCue: 'Detected "${m.group(0)}"',
-        ),
-      );
-      idx++;
-    }
-    return timers;
-  }
-
-  static String _inferTimerLabel(String text, int matchStart) {
-    final windowStart = math.max(0, matchStart - 36);
-    final snippet = text.substring(windowStart, matchStart).toLowerCase();
-    if (snippet.contains('bake')) return 'Bake';
-    if (snippet.contains('simmer')) return 'Simmer';
-    if (snippet.contains('rest')) return 'Rest';
-    if (snippet.contains('chill') || snippet.contains('fridge')) return 'Chill';
-    if (snippet.contains('fry') || snippet.contains('crisp')) return 'Fry';
-    if (snippet.contains('sear')) return 'Sear';
-    if (snippet.contains('boil')) return 'Boil';
-    if (snippet.contains('roast')) return 'Roast';
-    if (snippet.contains('marinat')) return 'Marinate';
-    if (snippet.contains('saut')) return 'Sauté';
-    return 'Step Timer';
+    return detectStepTimersInText(text, idPrefix);
   }
 
   static bool _looksLikeIngredientLine(String line) {

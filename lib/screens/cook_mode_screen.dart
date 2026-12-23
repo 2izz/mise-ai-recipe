@@ -121,8 +121,9 @@ class _CookModeScreenState extends State<CookModeScreen>
     } else if (cmd.contains('back') || cmd.contains('previous')) {
       _goPrevious();
     } else if (cmd.contains('timer')) {
-      if (step.timers.isNotEmpty) {
-        final t = step.timers.first;
+      final stepTimers = step.effectiveTimers;
+      if (stepTimers.isNotEmpty) {
+        final t = stepTimers.first;
         app.timerManager.startTimer(
           id: t.id,
           label: t.label,
@@ -257,30 +258,59 @@ class _CookModeScreenState extends State<CookModeScreen>
                       ],
                     ),
                   ),
-                  // Quick Gram Toggle inside Cook Mode
-                  TextButton(
+                  // Quick Grams / Scale Unit Toggle
+                  IconButton.filledTonal(
+                    tooltip: _useGrams
+                        ? 'Showing grams (tap for cups & spoons)'
+                        : 'Switch ingredient amounts to grams (g)',
+                    style: IconButton.styleFrom(
+                      backgroundColor: _useGrams
+                          ? theme.colorScheme.primary.withValues(alpha: 0.16)
+                          : null,
+                      foregroundColor: _useGrams
+                          ? theme.colorScheme.primary
+                          : theme.colorScheme.onSurface,
+                    ),
                     onPressed: () {
                       HapticFeedback.selectionClick();
                       setState(() => _useGrams = !_useGrams);
                     },
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      minimumSize: const Size(44, 34),
-                      backgroundColor: _useGrams
-                          ? theme.colorScheme.primary.withValues(alpha: 0.14)
-                          : theme.colorScheme.surfaceContainerHighest,
-                    ),
-                    child: Text(
-                      _useGrams ? 'g' : 'vol',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w800,
-                        color: _useGrams
-                            ? theme.colorScheme.primary
-                            : theme.colorScheme.onSurface,
-                      ),
-                    ),
+                    icon: const Icon(Icons.scale_rounded, size: 19),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
+                  // Timer Sound Mute / Unmute Speaker Toggle (replaces old 'vol' button)
+                  ListenableBuilder(
+                    listenable: app.timerManager,
+                    builder: (context, _) {
+                      final isMuted = app.timerManager.isMuted;
+                      return IconButton.filledTonal(
+                        tooltip: isMuted
+                            ? 'Unmute timer chime'
+                            : 'Mute timer chime',
+                        style: IconButton.styleFrom(
+                          backgroundColor: isMuted
+                              ? theme.colorScheme.surfaceContainerHighest
+                              : theme.colorScheme.primary
+                                  .withValues(alpha: 0.14),
+                          foregroundColor: isMuted
+                              ? theme.colorScheme.onSurface
+                                  .withValues(alpha: 0.6)
+                              : theme.colorScheme.primary,
+                        ),
+                        onPressed: () {
+                          HapticFeedback.selectionClick();
+                          app.timerManager.toggleMute();
+                        },
+                        icon: Icon(
+                          isMuted
+                              ? Icons.volume_off_rounded
+                              : Icons.volume_up_rounded,
+                          size: 20,
+                        ),
+                      );
+                    },
+                  ),
+                  const SizedBox(width: 4),
                   // Hands-Free Voice / Tap Anywhere Toggle
                   IconButton.filledTonal(
                     tooltip: 'Toggle Hands-Free Voice & Tap-Anywhere Mode',
@@ -478,13 +508,13 @@ class _CookModeScreenState extends State<CookModeScreen>
                               ],
 
                               // Smart Auto-Timers Row (One-Tap Start Timer)
-                              if (step.timers.isNotEmpty) ...[
+                              if (step.effectiveTimers.isNotEmpty) ...[
                                 const SizedBox(height: 20),
                                 Wrap(
                                   spacing: 10,
                                   runSpacing: 10,
                                   children: [
-                                    for (final t in step.timers)
+                                    for (final t in step.effectiveTimers)
                                       _AutoTimerActionButton(
                                         config: t,
                                         recipeTitle: recipe.title,

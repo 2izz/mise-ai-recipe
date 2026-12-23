@@ -12,6 +12,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mise_ai_recipe/main.dart';
 import 'package:mise_ai_recipe/models/recipe.dart';
 import 'package:mise_ai_recipe/services/gemini_recipe_service.dart';
+import 'package:mise_ai_recipe/services/local_storage_service.dart';
+import 'package:mise_ai_recipe/services/timer_manager.dart';
 import 'package:mise_ai_recipe/state/app_state.dart';
 import 'package:mise_ai_recipe/theme/app_theme.dart';
 import 'package:mise_ai_recipe/widgets/inline_step_text.dart';
@@ -77,6 +79,73 @@ Instructions:
       expect(recipe.steps.length, 2);
       expect(recipe.steps.first.timers.first.durationSeconds, 360);
       expect(recipe.steps.last.timers.first.durationSeconds, 180);
+    });
+
+    test('detectStepTimersInText parses hyphenated and mixed-unit ranges accurately', () {
+      final bakeTimers = detectStepTimersInText(
+        'Bake at 185°C (365°F) for 10-12 minutes until golden.',
+        'bake_step',
+      );
+      expect(bakeTimers, hasLength(1));
+      expect(bakeTimers.first.durationSeconds, 660);
+      expect(bakeTimers.first.label, 'Bake');
+
+      final chillTimers = detectStepTimersInText(
+        'Chill the dough for 30 minutes - 1 hour before scooping ~105g balls.',
+        'chill_step',
+      );
+      expect(chillTimers, hasLength(1));
+      expect(chillTimers.first.durationSeconds, 1800);
+      expect(chillTimers.first.label, 'Chill');
+
+      // RecipeStep.effectiveTimers falls back to regex even when timers list is empty
+      const legacyStep = RecipeStep(
+        id: 'legacy_1',
+        stepNumber: 3,
+        title: 'Bake',
+        instruction: 'Bake for 10-12 minutes at 185°C (365°F).',
+        timers: [],
+      );
+      expect(legacyStep.effectiveTimers, hasLength(1));
+      expect(legacyStep.effectiveTimers.first.durationSeconds, 660);
+    });
+
+    test('TimerManager persists endTimestampMs and recalculates accurately across backgrounding', () async {
+      final storage = LocalStorageService();
+      final manager = TimerManager(storage: storage);
+      addTearDown(manager.dispose);
+
+      await manager.initialize();
+      final startMs = DateTime.now().millisecondsSinceEpoch;
+      manager.startTimer(
+        id: 'bg_timer_1',
+        label: 'Bake Cookies',
+        recipeTitle: 'Cookies',
+        stepNumber: 4,
+        durationSeconds: 660,
+      );
+
+      expect(manager.timers, hasLength(1));
+      expect(manager.timers.first.endTimestampMs, isNotNull);
+
+      // Simulate returning from background 200 seconds later
+      manager.recalculateFromClock(nowOverrideMs: startMs + 200 * 1000);
+      expect(manager.timers.first.remainingSeconds, inInclusiveRange(458, 461));
+
+      // Verify persistence in SharedPreferences restores remaining time cleanly
+      final reloaded = TimerManager(storage: storage);
+      addTearDown(reloaded.dispose);
+      await reloaded.initialize();
+      expect(reloaded.timers, hasLength(1));
+      expect(reloaded.timers.first.id, 'bg_timer_1');
+      expect(reloaded.timers.first.endTimestampMs, isNotNull);
+
+      // Simulate advancing past endTimestampMs -> marks finished
+      reloaded.recalculateFromClock(
+        nowOverrideMs: reloaded.timers.first.endTimestampMs! + 5000,
+      );
+      expect(reloaded.timers.first.isFinished, isTrue);
+      expect(reloaded.timers.first.remainingSeconds, 0);
     });
 
     test('calls FastAPI POST /extract-video backend and parses returned Recipe JSON', () async {
@@ -485,14 +554,21 @@ Instructions:
 
         expect(find.text('Step 1 of 6'), findsOneWidget);
         expect(find.text('Brown the Butter to Hazelnut Aroma'), findsOneWidget);
+        // Raw 'vol' button replaced with speaker + scale icons
+        expect(find.text('vol'), findsNothing);
+        expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.scale_rounded), findsOneWidget);
 
-        // 7. Start Auto-Timer & verify Floating Timer Pill Bar appears
+        // 7. Start Auto-Timer & verify deduplicated single Floating Timer Bar + PiP button
         final startTimerFinder = find.textContaining('Start Timer • Brown Butter');
         await tester.ensureVisible(startTimerFinder);
         await tester.pumpAndSettle();
         await tester.tap(startTimerFinder);
         await tester.pump(const Duration(milliseconds: 300));
         expect(appState.timerManager.timers.length, 1);
+        expect(find.byIcon(Icons.picture_in_picture_alt_rounded), findsOneWidget);
+        // Deduplicated: timer label appears only once inside the bar (not stacked twice)
+        expect(find.text('Brown Butter'), findsOneWidget);
 
         // 8. Toggle "Show Me How" looping video clip
         final clipToggle = find.text('Show Me How (Loop Clip)');
@@ -585,6 +661,48 @@ Instructions:
 
         expect(appState.recipes.length, 4);
         expect(find.text('Crispy Chili-Oil Scallion Smash Noodles'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'deletes a recipe with confirmation from both Recipe Overview header and Home Library card',
+      (tester) async {
+        tester.view.physicalSize = const Size(430, 932);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final appState = AppState();
+        await tester.runAsync(() => appState.initialize());
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MiseAiRecipeApp(
+            appState: appState,
+            showSplashOnStart: false,
+            enableAmbientAnimations: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(appState.recipes.length, 3);
+
+        // 1. Delete from Home Library card
+        await tester.tap(find.byIcon(Icons.delete_outline_rounded).first);
+        await tester.pumpAndSettle();
+        expect(find.text('Delete Recipe?'), findsOneWidget);
+        await tester.tap(find.text('Delete'));
+        await tester.pumpAndSettle();
+        expect(appState.recipes.length, 2);
+
+        // 2. Open remaining recipe & delete from Recipe Overview header
+        await tester.tap(find.text(appState.recipes.first.title));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Delete Recipe'));
+        await tester.pumpAndSettle();
+        expect(find.text('Delete Recipe?'), findsOneWidget);
+        await tester.tap(find.text('Delete'));
+        await tester.pumpAndSettle();
+        expect(appState.recipes.length, 1);
       },
     );
   });

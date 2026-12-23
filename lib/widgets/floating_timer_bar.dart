@@ -4,8 +4,11 @@ import 'package:flutter/material.dart';
 import '../models/active_timer.dart';
 import '../services/timer_manager.dart';
 
-/// Persistent floating pill bar for multiple simultaneous cooking timers,
-/// featuring circular countdown progress rings that pulse softly when finished.
+/// Persistent floating pill bar for simultaneous cooking timers:
+/// - Single active timer renders as ONE clean deduplicated compact row (never stacked twice).
+/// - Multiple timers render as a scrollable pill strip that expands cleanly without duplicating.
+/// - Includes a "Float Timer (PiP)" button that launches a floating mini-timer over
+///   the iPhone Home Screen / desktop using HTML5 Canvas + Picture-in-Picture.
 class FloatingTimerBar extends StatefulWidget {
   final TimerManager timerManager;
 
@@ -49,6 +52,20 @@ class _FloatingTimerBarState extends State<FloatingTimerBar>
     super.dispose();
   }
 
+  Future<void> _handleFloatPip() async {
+    final ok = await widget.timerManager.togglePip();
+    if (!ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            'Floating PiP timer works in Safari / Chrome on iOS & desktop browsers.',
+          ),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -59,16 +76,17 @@ class _FloatingTimerBarState extends State<FloatingTimerBar>
 
         final theme = Theme.of(context);
         final isDark = theme.brightness == Brightness.dark;
+        final isPipActive = widget.timerManager.isPipActive;
 
         return AnimatedSize(
-          duration: const Duration(milliseconds: 260),
+          duration: const Duration(milliseconds: 240),
           curve: Curves.easeOutCubic,
           child: Container(
             margin: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-            padding: const EdgeInsets.all(10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(
               color: isDark ? const Color(0xFF332A24) : const Color(0xFF33261F),
-              borderRadius: BorderRadius.circular(26),
+              borderRadius: BorderRadius.circular(24),
               boxShadow: [
                 BoxShadow(
                   color: Colors.black.withValues(alpha: 0.25),
@@ -83,134 +101,382 @@ class _FloatingTimerBarState extends State<FloatingTimerBar>
                 width: widget.timerManager.hasFinishedTimers ? 2 : 1.2,
               ),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // Horizontal pill strip (compact view)
-                Row(
-                  children: [
-                    Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
+            child: timers.length == 1
+                // Deduplicated single-timer compact row (never stacked twice)
+                ? _SingleTimerRow(
+                    timer: timers.first,
+                    pulse: _pulseController,
+                    isPipActive: isPipActive,
+                    onAddMinute: () =>
+                        widget.timerManager.addSeconds(timers.first.id, 60),
+                    onTogglePause: () =>
+                        widget.timerManager.togglePause(timers.first.id),
+                    onDismiss: () =>
+                        widget.timerManager.dismissTimer(timers.first.id),
+                    onTogglePip: _handleFloatPip,
+                  )
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (!_expanded)
+                        Row(
                           children: [
-                            for (final timer in timers)
-                              Padding(
-                                padding: const EdgeInsets.only(right: 8),
-                                child: _TimerRingPill(
-                                  timer: timer,
-                                  pulse: _pulseController,
-                                  onTap: () => widget.timerManager.togglePause(timer.id),
+                            Expanded(
+                              child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  children: [
+                                    for (final timer in timers)
+                                      Padding(
+                                        padding:
+                                            const EdgeInsets.only(right: 8),
+                                        child: _TimerRingPill(
+                                          timer: timer,
+                                          pulse: _pulseController,
+                                          onTap: () => widget.timerManager
+                                              .togglePause(timer.id),
+                                        ),
+                                      ),
+                                  ],
                                 ),
                               ),
+                            ),
+                            _PipPillButton(
+                              active: isPipActive,
+                              compact: true,
+                              onTap: _handleFloatPip,
+                            ),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: 'Expand timer controls',
+                              onPressed: () =>
+                                  setState(() => _expanded = true),
+                              icon: const Icon(
+                                Icons.tune_rounded,
+                                color: Colors.white70,
+                                size: 19,
+                              ),
+                            ),
+                          ],
+                        )
+                      else ...[
+                        Row(
+                          children: [
+                            Text(
+                              '${timers.length} Active Timers',
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const Spacer(),
+                            _PipPillButton(
+                              active: isPipActive,
+                              compact: false,
+                              onTap: _handleFloatPip,
+                            ),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: 'Collapse timers',
+                              onPressed: () =>
+                                  setState(() => _expanded = false),
+                              icon: const Icon(
+                                Icons.keyboard_arrow_down_rounded,
+                                color: Colors.white70,
+                                size: 20,
+                              ),
+                            ),
                           ],
                         ),
-                      ),
-                    ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      tooltip: _expanded ? 'Collapse timers' : 'Expand timer controls',
-                      onPressed: () => setState(() => _expanded = !_expanded),
-                      icon: Icon(
-                        _expanded
-                            ? Icons.keyboard_arrow_down_rounded
-                            : Icons.tune_rounded,
-                        color: Colors.white70,
-                        size: 20,
-                      ),
-                    ),
-                  ],
-                ),
-
-                // Expanded detail controls for each active timer
-                if (_expanded) ...[
-                  const Divider(color: Colors.white12, height: 14),
-                  for (final timer in timers)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
-                        children: [
-                          _CircularRing(
-                            progress: timer.progress,
-                            isFinished: timer.isFinished,
-                            pulse: _pulseController,
-                            size: 32,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  timer.label,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 13.5,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                Text(
-                                  timer.isFinished
-                                      ? 'Done! Tap check to dismiss'
-                                      : 'Step ${timer.stepNumber} • ${timer.formattedRemaining}',
-                                  style: TextStyle(
-                                    color: timer.isFinished
-                                        ? const Color(0xFF4ADE80)
-                                        : Colors.white60,
-                                    fontSize: 12,
-                                    fontFeatures: const [FontFeature.tabularFigures()],
-                                  ),
-                                ),
-                              ],
+                        const Divider(color: Colors.white12, height: 10),
+                        for (final timer in timers)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: _ExpandedTimerTile(
+                              timer: timer,
+                              pulse: _pulseController,
+                              onAddMinute: () =>
+                                  widget.timerManager.addSeconds(timer.id, 60),
+                              onTogglePause: () =>
+                                  widget.timerManager.togglePause(timer.id),
+                              onDismiss: () =>
+                                  widget.timerManager.dismissTimer(timer.id),
                             ),
                           ),
-                          TextButton(
-                            onPressed: () =>
-                                widget.timerManager.addSeconds(timer.id, 60),
-                            style: TextButton.styleFrom(
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(horizontal: 8),
-                              minimumSize: const Size(42, 32),
-                            ),
-                            child: const Text('+1m', style: TextStyle(fontSize: 12)),
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            onPressed: () =>
-                                widget.timerManager.togglePause(timer.id),
-                            icon: Icon(
-                              timer.isFinished
-                                  ? Icons.check_circle_rounded
-                                  : timer.isRunning
-                                      ? Icons.pause_rounded
-                                      : Icons.play_arrow_rounded,
-                              color: timer.isFinished
-                                  ? const Color(0xFF4ADE80)
-                                  : Colors.white,
-                              size: 20,
-                            ),
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            onPressed: () =>
-                                widget.timerManager.dismissTimer(timer.id),
-                            icon: const Icon(
-                              Icons.close_rounded,
-                              color: Colors.white54,
-                              size: 18,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-              ],
-            ),
+                      ],
+                    ],
+                  ),
           ),
         );
       },
+    );
+  }
+}
+
+class _SingleTimerRow extends StatelessWidget {
+  final ActiveTimer timer;
+  final Animation<double> pulse;
+  final bool isPipActive;
+  final VoidCallback onAddMinute;
+  final VoidCallback onTogglePause;
+  final VoidCallback onDismiss;
+  final VoidCallback onTogglePip;
+
+  const _SingleTimerRow({
+    required this.timer,
+    required this.pulse,
+    required this.isPipActive,
+    required this.onAddMinute,
+    required this.onTogglePause,
+    required this.onDismiss,
+    required this.onTogglePip,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        _CircularRing(
+          progress: timer.progress,
+          isFinished: timer.isFinished,
+          pulse: pulse,
+          size: 32,
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                timer.isFinished ? 'DONE!' : timer.formattedRemaining,
+                style: TextStyle(
+                  color: timer.isFinished
+                      ? const Color(0xFF4ADE80)
+                      : Colors.white,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 15,
+                  height: 1.05,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              const SizedBox(height: 1),
+              Text(
+                timer.label,
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+          ),
+        ),
+        _PipPillButton(
+          active: isPipActive,
+          compact: false,
+          onTap: onTogglePip,
+        ),
+        const SizedBox(width: 2),
+        TextButton(
+          onPressed: onAddMinute,
+          style: TextButton.styleFrom(
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            minimumSize: const Size(36, 32),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          child: const Text(
+            '+1m',
+            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+          ),
+        ),
+        IconButton(
+          visualDensity: VisualDensity.compact,
+          tooltip: timer.isFinished
+              ? 'Dismiss'
+              : timer.isRunning
+                  ? 'Pause timer'
+                  : 'Resume timer',
+          onPressed: onTogglePause,
+          icon: Icon(
+            timer.isFinished
+                ? Icons.check_circle_rounded
+                : timer.isRunning
+                    ? Icons.pause_rounded
+                    : Icons.play_arrow_rounded,
+            color: timer.isFinished ? const Color(0xFF4ADE80) : Colors.white,
+            size: 20,
+          ),
+        ),
+        IconButton(
+          visualDensity: VisualDensity.compact,
+          tooltip: 'Dismiss timer',
+          onPressed: onDismiss,
+          icon: const Icon(
+            Icons.close_rounded,
+            color: Colors.white54,
+            size: 18,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ExpandedTimerTile extends StatelessWidget {
+  final ActiveTimer timer;
+  final Animation<double> pulse;
+  final VoidCallback onAddMinute;
+  final VoidCallback onTogglePause;
+  final VoidCallback onDismiss;
+
+  const _ExpandedTimerTile({
+    required this.timer,
+    required this.pulse,
+    required this.onAddMinute,
+    required this.onTogglePause,
+    required this.onDismiss,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        _CircularRing(
+          progress: timer.progress,
+          isFinished: timer.isFinished,
+          pulse: pulse,
+          size: 30,
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                timer.label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 13,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              Text(
+                timer.isFinished
+                    ? 'Done! Tap check to dismiss'
+                    : 'Step ${timer.stepNumber} • ${timer.formattedRemaining}',
+                style: TextStyle(
+                  color: timer.isFinished
+                      ? const Color(0xFF4ADE80)
+                      : Colors.white60,
+                  fontSize: 11.5,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
+        TextButton(
+          onPressed: onAddMinute,
+          style: TextButton.styleFrom(
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            minimumSize: const Size(38, 30),
+          ),
+          child: const Text('+1m', style: TextStyle(fontSize: 12)),
+        ),
+        IconButton(
+          visualDensity: VisualDensity.compact,
+          onPressed: onTogglePause,
+          icon: Icon(
+            timer.isFinished
+                ? Icons.check_circle_rounded
+                : timer.isRunning
+                    ? Icons.pause_rounded
+                    : Icons.play_arrow_rounded,
+            color: timer.isFinished ? const Color(0xFF4ADE80) : Colors.white,
+            size: 20,
+          ),
+        ),
+        IconButton(
+          visualDensity: VisualDensity.compact,
+          onPressed: onDismiss,
+          icon: const Icon(
+            Icons.close_rounded,
+            color: Colors.white54,
+            size: 18,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _PipPillButton extends StatelessWidget {
+  final bool active;
+  final bool compact;
+  final VoidCallback onTap;
+
+  const _PipPillButton({
+    required this.active,
+    required this.compact,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: active ? 'Close Floating PiP Timer' : 'Float Timer (PiP)',
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: Container(
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 8 : 9,
+            vertical: 5,
+          ),
+          decoration: BoxDecoration(
+            color: active
+                ? const Color(0xFFFF6B6B)
+                : Colors.white.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: active
+                  ? const Color(0xFFFF8E8E)
+                  : Colors.white.withValues(alpha: 0.18),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.picture_in_picture_alt_rounded,
+                size: 14,
+                color: Colors.white,
+              ),
+              if (!compact) ...[
+                const SizedBox(width: 4),
+                Text(
+                  active ? 'Floating' : 'PiP',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

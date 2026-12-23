@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/active_timer.dart';
 import '../models/grocery_item.dart';
 import '../models/recipe.dart';
 
@@ -11,6 +12,7 @@ class LocalStorageService {
   static const _recipesKey = 'mise_ai_recipes_v1';
   static const _groceryKey = 'mise_ai_grocery_v1';
   static const _checkedMapKey = 'mise_ai_checked_ingredients_v1';
+  static const _activeTimersKey = 'mise_ai_active_timers_v1';
   static const _themeModeKey = 'mise_ai_theme_mode_v1';
   static const _geminiKey = 'mise_ai_gemini_api_key_v1';
   static const _backendUrlKey = 'mise_ai_backend_url_v1';
@@ -81,6 +83,30 @@ class LocalStorageService {
     final prefs = await _prefs;
     final serializable = map.map((k, v) => MapEntry(k, v.toList()));
     await prefs.setString(_checkedMapKey, jsonEncode(serializable));
+  }
+
+  Future<List<ActiveTimer>> loadActiveTimers() async {
+    final prefs = await _prefs;
+    final raw = prefs.getString(_activeTimersKey);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw) as List<dynamic>;
+      return decoded
+          .map((e) => ActiveTimer.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> saveActiveTimers(List<ActiveTimer> timers) async {
+    final prefs = await _prefs;
+    if (timers.isEmpty) {
+      await prefs.remove(_activeTimersKey);
+      return;
+    }
+    final payload = jsonEncode(timers.map((t) => t.toJson()).toList());
+    await prefs.setString(_activeTimersKey, payload);
   }
 
   Future<ThemeMode> loadThemeMode() async {

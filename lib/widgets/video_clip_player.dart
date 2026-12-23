@@ -2,19 +2,25 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/recipe.dart';
+import '../state/app_state.dart';
 import 'recipe_cover_art.dart';
+import 'web_video_clip.dart';
 
 /// Interactive "Show Me How" looping timestamped video clip player for Cook Mode.
-/// Continuously loops the exact [clip] start-to-end window with an animated
-/// playhead, visual technique cue overlay, and optional external deep-link jump.
+/// On Web, embeds a real muted `playsinline` HTML5 `<video>` element streaming
+/// from the backend's HTTP Range `/video-stream` endpoint that seeks to
+/// `clip.startSeconds` and loops strictly until `clip.endSeconds`.
+/// Falls back cleanly to animated cover art when offline or for sample recipes.
 class VideoClipPlayer extends StatefulWidget {
   final Recipe recipe;
   final VideoTimestampClip clip;
+  final String? backendUrlOverride;
 
   const VideoClipPlayer({
     super.key,
     required this.recipe,
     required this.clip,
+    this.backendUrlOverride,
   });
 
   @override
@@ -26,6 +32,9 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
   late AnimationController _loopController;
   bool _isPlaying = true;
   bool _isMuted = true;
+  bool _videoReady = false;
+  bool _videoErrored = false;
+  double? _realCurrentSeconds;
 
   @override
   void initState() {
@@ -39,8 +48,14 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
   @override
   void didUpdateWidget(covariant VideoClipPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.recipe.sourceUrl != widget.recipe.sourceUrl) {
+      _videoReady = false;
+      _videoErrored = false;
+      _realCurrentSeconds = null;
+    }
     if (oldWidget.clip.startSeconds != widget.clip.startSeconds ||
         oldWidget.clip.endSeconds != widget.clip.endSeconds) {
+      _realCurrentSeconds = widget.clip.startSeconds.toDouble();
       _loopController.duration =
           Duration(seconds: widget.clip.durationSeconds.clamp(4, 20));
       if (_isPlaying) {
@@ -55,6 +70,21 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
   void dispose() {
     _loopController.dispose();
     super.dispose();
+  }
+
+  String? _resolveStreamUrl(BuildContext context) {
+    final sourceUrl = widget.recipe.sourceUrl?.trim();
+    if (sourceUrl == null ||
+        sourceUrl.isEmpty ||
+        !sourceUrl.startsWith('http')) {
+      return null;
+    }
+    final scope = context.dependOnInheritedWidgetOfExactType<AppStateScope>();
+    final rawBackend =
+        (widget.backendUrlOverride ?? scope?.notifier?.backendUrl ?? '').trim();
+    if (rawBackend.isEmpty) return null;
+    final cleanBackend = rawBackend.replaceAll(RegExp(r'/+$'), '');
+    return '$cleanBackend/video-stream?url=${Uri.encodeQueryComponent(sourceUrl)}';
   }
 
   void _togglePlay() {
@@ -90,11 +120,14 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final streamUrl = _resolveStreamUrl(context);
+    final showRealVideo =
+        isWebVideoClipSupported && streamUrl != null && !_videoErrored;
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(20),
       child: Container(
-        height: 196,
+        height: 220,
         decoration: BoxDecoration(
           color: const Color(0xFF141518),
           borderRadius: BorderRadius.circular(20),
@@ -103,17 +136,68 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // Animated subtle Ken Burns motion over cover frame to simulate active loop clip
-            AnimatedBuilder(
-              animation: _loopController,
-              builder: (context, child) {
-                final zoom = 1.0 + (0.07 * _loopController.value);
-                return Transform.scale(scale: zoom, child: child);
-              },
-              child: RecipeCoverArt(
-                recipe: widget.recipe,
-                emojiSize: 54,
-                showDarkScrim: true,
+            // Fallback cover art underneath (visible while video buffers or on VM/offline)
+            if (!_videoReady || !showRealVideo)
+              AnimatedBuilder(
+                animation: _loopController,
+                builder: (context, child) {
+                  final zoom = 1.0 + (0.06 * _loopController.value);
+                  return Transform.scale(scale: zoom, child: child);
+                },
+                child: RecipeCoverArt(
+                  recipe: widget.recipe,
+                  emojiSize: 54,
+                  showDarkScrim: true,
+                ),
+              ),
+
+            // Real HTML5 <video> streaming from /video-stream?url=...
+            if (showRealVideo)
+              Positioned.fill(
+                child: WebVideoClip(
+                  streamUrl: streamUrl,
+                  startSeconds: widget.clip.startSeconds,
+                  endSeconds: widget.clip.endSeconds,
+                  isPlaying: _isPlaying,
+                  isMuted: _isMuted,
+                  onReady: () {
+                    if (mounted && !_videoReady) {
+                      setState(() => _videoReady = true);
+                    }
+                  },
+                  onError: () {
+                    if (mounted && !_videoErrored) {
+                      setState(() {
+                        _videoErrored = true;
+                        _videoReady = false;
+                      });
+                    }
+                  },
+                  onTimeUpdate: (sec) {
+                    if (mounted) {
+                      setState(() => _realCurrentSeconds = sec);
+                    }
+                  },
+                ),
+              ),
+
+            // Bottom gradient scrim for legible captions over live video
+            Positioned.fill(
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.black.withValues(alpha: 0.45),
+                        Colors.transparent,
+                        Colors.black.withValues(alpha: 0.78),
+                      ],
+                      stops: const [0.0, 0.42, 1.0],
+                    ),
+                  ),
+                ),
               ),
             ),
 
@@ -137,10 +221,14 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Icon(
-                            Icons.loop_rounded,
+                          Icon(
+                            _videoReady
+                                ? Icons.videocam_rounded
+                                : Icons.loop_rounded,
                             size: 13,
-                            color: Color(0xFFFF7243),
+                            color: _videoReady
+                                ? const Color(0xFF6BCB77)
+                                : const Color(0xFFFF7243),
                           ),
                           const SizedBox(width: 5),
                           Flexible(
@@ -167,8 +255,10 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
                       onTap: _openOriginalAtTimestamp,
                       borderRadius: BorderRadius.circular(999),
                       child: Container(
-                        padding:
-                            const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
                         decoration: BoxDecoration(
                           color: Colors.black.withValues(alpha: 0.6),
                           borderRadius: BorderRadius.circular(999),
@@ -203,7 +293,7 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
               child: GestureDetector(
                 onTap: _togglePlay,
                 child: AnimatedOpacity(
-                  opacity: _isPlaying ? 0.82 : 1.0,
+                  opacity: _isPlaying ? (_videoReady ? 0.55 : 0.82) : 1.0,
                   duration: const Duration(milliseconds: 200),
                   child: Container(
                     width: 48,
@@ -214,7 +304,9 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
                       border: Border.all(color: Colors.white30),
                     ),
                     child: Icon(
-                      _isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      _isPlaying
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
                       color: Colors.white,
                       size: 28,
                     ),
@@ -223,7 +315,7 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
               ),
             ),
 
-            // Bottom visual cue caption + animated timestamp scrubber
+            // Bottom visual cue caption + synced timestamp scrubber
             Positioned(
               left: 12,
               right: 12,
@@ -255,9 +347,25 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
                   AnimatedBuilder(
                     animation: _loopController,
                     builder: (context, _) {
-                      final currentSec = widget.clip.startSeconds +
-                          (_loopController.value * widget.clip.durationSeconds)
-                              .floor();
+                      final span =
+                          widget.clip.durationSeconds.clamp(1, 3600).toDouble();
+                      final double progressVal;
+                      final int currentSec;
+
+                      if (_videoReady && _realCurrentSeconds != null) {
+                        currentSec = _realCurrentSeconds!.floor();
+                        progressVal = ((_realCurrentSeconds! -
+                                    widget.clip.startSeconds) /
+                                span)
+                            .clamp(0.0, 1.0);
+                      } else {
+                        progressVal = _loopController.value;
+                        currentSec = widget.clip.startSeconds +
+                            (_loopController.value *
+                                    widget.clip.durationSeconds)
+                                .floor();
+                      }
+
                       return Row(
                         children: [
                           Text(
@@ -274,7 +382,7 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
                             child: ClipRRect(
                               borderRadius: BorderRadius.circular(99),
                               child: LinearProgressIndicator(
-                                value: _loopController.value,
+                                value: progressVal,
                                 minHeight: 4,
                                 backgroundColor: Colors.white24,
                                 valueColor: AlwaysStoppedAnimation<Color>(
@@ -292,15 +400,15 @@ class _VideoClipPlayerState extends State<VideoClipPlayer>
                               fontFeatures: [FontFeature.tabularFigures()],
                             ),
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 8),
                           GestureDetector(
                             onTap: () => setState(() => _isMuted = !_isMuted),
                             child: Icon(
                               _isMuted
                                   ? Icons.volume_off_rounded
                                   : Icons.volume_up_rounded,
-                              size: 16,
-                              color: Colors.white70,
+                              size: 17,
+                              color: Colors.white,
                             ),
                           ),
                         ],

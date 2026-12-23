@@ -42,7 +42,7 @@ class AppState extends ChangeNotifier {
     ShareIntentService? shareIntentService,
   })  : storage = storage ?? LocalStorageService(),
         geminiService = geminiService ?? GeminiRecipeService(),
-        timerManager = timerManager ?? TimerManager(),
+        timerManager = timerManager ?? TimerManager(storage: storage),
         shareIntentService = shareIntentService ?? ShareIntentService();
 
   bool get isInitialized => _isInitialized;
@@ -121,6 +121,7 @@ class AppState extends ChangeNotifier {
     _geminiApiKey = await storage.loadGeminiApiKey();
     _backendUrl = await storage.loadBackendUrl();
     _defaultUseGrams = await storage.loadDefaultGrams();
+    await timerManager.initialize();
 
     _shareSub = shareIntentService.sharedTextStream.listen((payload) {
       _pendingSharePayload = payload;

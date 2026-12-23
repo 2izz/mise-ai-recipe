@@ -1,22 +1,33 @@
-"""Hardened video metadata & subtitle/caption extractor powered by yt-dlp.
+"""Hardened video metadata, subtitle, and cached MP4 extractor powered by yt-dlp.
 
-Extracts title, full description/caption, uploader, thumbnail, chapters, and
-any available subtitles/captions WITHOUT downloading heavy video/audio files.
-Clearly detects cloud-IP blocks or empty text and raises VideoBlockedError so
-the API returns HTTP 422 and never sends blank text to Gemini.
+- Extracts title, full description/caption, uploader, thumbnail, chapters, and
+  up to ONE English subtitle/caption track without wildcard 429 storms.
+- Caches compact Safari-compatible MP4 short videos (<25 MB) in a bounded temp
+  directory for both Gemini visual timestamp matching and HTTP Range streaming
+  via `GET /video-stream?url=...`.
+- Clearly detects cloud-IP blocks or empty text and raises VideoBlockedError so
+  the API returns HTTP 422 and never sends blank text to Gemini.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
 import yt_dlp
 
 logger = logging.getLogger("mise_ai.extractor")
+
+VIDEO_CACHE_DIR = Path(tempfile.gettempdir()) / "mise_ai_video_cache"
+MAX_VIDEO_BYTES = 26 * 1024 * 1024  # 26 MB per short video
+MAX_CACHE_FILES = 12
+MAX_CACHE_TOTAL_BYTES = 160 * 1024 * 1024
 
 GENERIC_TITLES = {
     "",
@@ -69,6 +80,7 @@ class ExtractedVideoData:
     chapters: list[dict[str, Any]] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     timestamped_subtitles: str = ""
+    video_file_path: Path | None = None
     warnings: list[str] = field(default_factory=list)
 
     def combined_text(self) -> str:
@@ -95,7 +107,7 @@ class ExtractedVideoData:
         return "\n\n".join(sections).strip()
 
     def has_usable_text(self) -> bool:
-        """Returns True only if we extracted meaningful text for Gemini to parse."""
+        """Returns True if we extracted meaningful text for Gemini to parse."""
         has_subs = len(self.timestamped_subtitles.strip()) >= 15
         has_desc = len(self.description.strip()) >= 15
         clean_title = self.title.strip()
@@ -231,20 +243,103 @@ def _pick_single_subtitle_url(info: dict[str, Any]) -> str | None:
     return None
 
 
-def extract_video_data(url: str) -> ExtractedVideoData:
-    """Fetches lightweight video metadata & up to ONE English caption track via yt-dlp.
+def _cache_key_for_url(url: str) -> str:
+    return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:24]
 
-    Never downloads heavy video/audio streams, and never aborts if subtitle
-    fetching is rate-limited when title/description metadata is already present.
-    Raises VideoBlockedError (mapped to HTTP 422) if the platform blocks access
-    or returns zero usable text.
+
+def _prune_video_cache(cache_dir: Path) -> None:
+    """Evicts oldest cached MP4 files if the cache exceeds size or file count limits."""
+    if not cache_dir.exists():
+        return
+    files = sorted(
+        [p for p in cache_dir.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".m4v", ".webm")],
+        key=lambda p: p.stat().st_mtime,
+    )
+    total_size = sum(p.stat().st_size for p in files)
+    while files and (len(files) > MAX_CACHE_FILES or total_size > MAX_CACHE_TOTAL_BYTES):
+        oldest = files.pop(0)
+        try:
+            total_size -= oldest.stat().st_size
+            oldest.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def get_cached_video_path(url: str, cache_dir: Path | None = None) -> Path | None:
+    """Returns existing cached MP4 path for [url] if present and non-empty."""
+    target_dir = cache_dir or VIDEO_CACHE_DIR
+    key = _cache_key_for_url(url)
+    for ext in (".mp4", ".webm", ".m4v"):
+        candidate = target_dir / f"{key}{ext}"
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    return None
+
+
+def download_video_to_cache(url: str, cache_dir: Path | None = None) -> Path:
+    """Downloads a compact Safari-compatible MP4 for [url] into the temp cache."""
+    clean_url = url.strip()
+    target_dir = cache_dir or VIDEO_CACHE_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    existing = get_cached_video_path(clean_url, target_dir)
+    if existing is not None:
+        return existing
+
+    key = _cache_key_for_url(clean_url)
+    out_template = str(target_dir / f"{key}.%(ext)s")
+
+    # Prefer single-file progressive H.264 MP4 (works natively in Safari iOS without ffmpeg)
+    dl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": (
+            "best[ext=mp4][vcodec^=avc1][acodec!=none][filesize<25M]/"
+            "best[ext=mp4][acodec!=none][filesize<25M]/"
+            "best[ext=mp4][filesize<25M]/"
+            "worst[ext=mp4][acodec!=none]/"
+            "best[ext=mp4]/best[filesize<26M]/best"
+        ),
+        "max_filesize": MAX_VIDEO_BYTES,
+        "outtmpl": out_template,
+        "socket_timeout": 20,
+        "retries": 2,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(dl_opts) as ydl:
+            ydl.download([clean_url])
+    except yt_dlp.utils.DownloadError as exc:
+        plat_name = platform_display_name(detect_platform(clean_url))
+        raise VideoBlockedError(
+            f"{plat_name} could not be downloaded for streaming ({str(exc)[:160]})."
+        ) from exc
+
+    downloaded = get_cached_video_path(clean_url, target_dir)
+    if downloaded is None:
+        raise VideoBlockedError("Video download exceeded size limit or produced no playable MP4.")
+
+    _prune_video_cache(target_dir)
+    return downloaded
+
+
+def extract_video_data(url: str, download_video: bool = True) -> ExtractedVideoData:
+    """Fetches video metadata, up to ONE English caption track, and cached short MP4.
+
+    - Metadata + caption fetch runs first (fast, non-fatal if caption 429s).
+    - Short video download to temp cache runs best-effort for Gemini visual
+      timestamp matching and `/video-stream` playback (skipped gracefully if >25MB
+      or duration > 5 minutes).
+    - Raises VideoBlockedError (HTTP 422) if the platform blocks access or yields
+      zero usable text AND no cached video.
     """
     clean_url = url.strip()
     platform = detect_platform(clean_url)
     plat_name = platform_display_name(platform)
     result = ExtractedVideoData(url=clean_url, platform=platform)
 
-    # Step 1: Metadata-only extraction (download=False, fast & resilient)
+    # Step 1: Metadata-only extraction (download=False)
     meta_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -311,11 +406,22 @@ def extract_video_data(url: str) -> ExtractedVideoData:
                     f"Subtitle fetch returned HTTP {resp.status_code}; using title and description."
                 )
         except Exception as exc:  # noqa: BLE001
-            result.warnings.append(f"Subtitle fetch skipped ({type(exc).__name__}); using title and description.")
+            result.warnings.append(
+                f"Subtitle fetch skipped ({type(exc).__name__}); using title and description."
+            )
     else:
         result.warnings.append("No subtitle track available; using title and description.")
 
-    if not result.has_usable_text():
+    # Step 3: Download compact short video into temp cache for visual matching & streaming
+    # Only auto-download videos under 6 minutes so long YouTube videos stay fast on free tier
+    if download_video and (result.duration_seconds == 0 or result.duration_seconds <= 360):
+        try:
+            result.video_file_path = download_video_to_cache(clean_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Short video cache download skipped: %s", exc)
+            result.warnings.append(f"Video stream cache skipped ({str(exc)[:100]}).")
+
+    if not result.has_usable_text() and result.video_file_path is None:
         raise VideoBlockedError(
             f"{plat_name} blocked server access or returned zero readable caption/subtitle text. "
             "Please copy the video caption or ingredients and paste them into the Text Import tab instead."

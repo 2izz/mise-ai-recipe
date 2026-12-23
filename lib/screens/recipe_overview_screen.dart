@@ -6,6 +6,7 @@ import '../models/recipe.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/bouncy_tap.dart';
+import '../widgets/delete_recipe_dialog.dart';
 import '../widgets/inline_step_text.dart';
 import '../widgets/recipe_cover_art.dart';
 import '../widgets/substitution_sheet.dart';
@@ -156,7 +157,7 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
               ),
               const SizedBox(width: 6),
               Padding(
-                padding: const EdgeInsets.only(right: 12, top: 8, bottom: 8),
+                padding: const EdgeInsets.symmetric(vertical: 8),
                 child: CircleAvatar(
                   backgroundColor: Colors.black.withValues(alpha: 0.48),
                   child: IconButton(
@@ -168,6 +169,27 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
                           builder: (_) => RecipeEditorScreen(recipe: recipe),
                         ),
                       );
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Padding(
+                padding: const EdgeInsets.only(right: 12, top: 8, bottom: 8),
+                child: CircleAvatar(
+                  backgroundColor: Colors.black.withValues(alpha: 0.48),
+                  child: IconButton(
+                    tooltip: 'Delete Recipe',
+                    icon: const Icon(
+                      Icons.delete_outline_rounded,
+                      color: Colors.white,
+                    ),
+                    onPressed: () async {
+                      final deleted =
+                          await confirmAndDeleteRecipe(context, recipe);
+                      if (deleted && context.mounted) {
+                        Navigator.of(context).pop();
+                      }
                     },
                   ),
                 ),
@@ -619,13 +641,13 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
                             height: 1.55,
                           ),
                         ),
-                        if (step.timers.isNotEmpty) ...[
+                        if (step.effectiveTimers.isNotEmpty) ...[
                           const SizedBox(height: 10),
                           Wrap(
                             spacing: 6,
                             runSpacing: 6,
                             children: [
-                              for (final t in step.timers)
+                              for (final t in step.effectiveTimers)
                                 Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 9,
