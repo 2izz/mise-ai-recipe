@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../models/recipe.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
+import '../widgets/cookie_mascot.dart';
 import '../widgets/delete_recipe_dialog.dart';
 import '../widgets/recipe_cover_art.dart';
 import '../widgets/tactile_press.dart';
@@ -210,19 +211,13 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Container(
-                    width: 64,
-                    height: 64,
-                    decoration: AppTheme.editorialCard(context, radius: 20),
-                    child: Icon(
-                      widget.favoritesOnly
-                          ? Icons.favorite_border_rounded
-                          : Icons.menu_book_outlined,
-                      size: 28,
-                      color: theme.colorScheme.primary,
-                    ),
+                  CookieMascot(
+                    size: 118,
+                    pose: widget.favoritesOnly
+                        ? MascotPose.happy
+                        : MascotPose.empty,
                   ),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 16),
                   Text(
                     libraryIsCompletelyEmpty
                         ? 'Your Kitchen Is Empty'

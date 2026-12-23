@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/grocery_item.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
+import '../widgets/cookie_mascot.dart';
 import '../widgets/tactile_press.dart';
 
 class GroceryListScreen extends StatelessWidget {
@@ -147,17 +148,11 @@ class GroceryListScreen extends StatelessWidget {
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Container(
-                    width: 60,
-                    height: 60,
-                    decoration: AppTheme.editorialCard(context, radius: 18),
-                    child: Icon(
-                      Icons.shopping_bag_outlined,
-                      size: 26,
-                      color: theme.colorScheme.primary,
-                    ),
+                  const CookieMascot(
+                    size: 116,
+                    pose: MascotPose.empty,
                   ),
-                  const SizedBox(height: 18),
+                  const SizedBox(height: 16),
                   Text('Your Grocery List Is Empty',
                       style: theme.textTheme.headlineSmall),
                   const SizedBox(height: 6),

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
+import '../widgets/chip_assistant_sheet.dart';
 import '../widgets/floating_timer_bar.dart';
 import '../widgets/tactile_press.dart';
 import 'grocery_list_screen.dart';
@@ -65,6 +66,9 @@ class _MainShellState extends State<MainShell> {
               bottom: 84,
               child: FloatingTimerBar(timerManager: app.timerManager),
             ),
+
+            // Draggable Peeking Side-Edge Mascot ("Chip") -> opens "Ask Chip" chat
+            const PeekingChipOverlay(),
 
             // Refined Editorial iOS Bottom Navigation Bar
             Positioned(

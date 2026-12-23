@@ -781,6 +781,240 @@ class GeminiRecipeService {
     throw Exception('All Gemini flash models failed (${summary.join(' ; ')})');
   }
 
+  /// Sends a conversational turn to "Chip", Mise's kitchen assistant, using
+  /// the configured Gemini API key (with the same auto-discovered flash model
+  /// fallback & retry chain). Includes full context on the user's saved recipes,
+  /// currently open recipe, and Mise app features.
+  Future<({String reply, bool usedLiveGemini, String? modelUsed})>
+      askChipKitchenAssistant({
+    required String userMessage,
+    required List<({String role, String text})> history,
+    required String apiKey,
+    required List<Recipe> savedRecipes,
+    Recipe? currentRecipe,
+  }) async {
+    final effectiveKey = resolveApiKey(apiKey);
+    final trimmedMsg = userMessage.trim();
+
+    if (effectiveKey.isEmpty) {
+      return (
+        reply: _offlineChipReply(
+          trimmedMsg,
+          savedRecipes: savedRecipes,
+          currentRecipe: currentRecipe,
+        ),
+        usedLiveGemini: false,
+        modelUsed: null,
+      );
+    }
+
+    final systemPrompt = _buildChipSystemPrompt(
+      savedRecipes: savedRecipes,
+      currentRecipe: currentRecipe,
+    );
+
+    final contents = <Map<String, dynamic>>[
+      {
+        'role': 'user',
+        'parts': [
+          {'text': systemPrompt},
+        ],
+      },
+      {
+        'role': 'model',
+        'parts': [
+          {
+            'text':
+                'Got it! I am Chip, your friendly Mise kitchen companion. Ready to help with cooking, substitutions, baking tips, or anything inside Mise.',
+          },
+        ],
+      },
+      for (final turn in history.length > 10
+          ? history.sublist(history.length - 10)
+          : history)
+        {
+          'role': turn.role == 'user' ? 'user' : 'model',
+          'parts': [
+            {'text': turn.text},
+          ],
+        },
+      {
+        'role': 'user',
+        'parts': [
+          {'text': trimmedMsg},
+        ],
+      },
+    ];
+
+    final encodedBody = jsonEncode({
+      'contents': contents,
+      'generationConfig': {
+        'temperature': 0.65,
+        'maxOutputTokens': 1024,
+      },
+    });
+    final headers = {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': effectiveKey,
+    };
+
+    final models = await discoverFlashModels(effectiveKey);
+    final errors = <String>[];
+
+    for (final modelId in models) {
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent',
+      );
+      for (var attempt = 0; attempt <= 2; attempt++) {
+        http.Response response;
+        try {
+          response = await _client
+              .post(uri, headers: headers, body: encodedBody)
+              .timeout(const Duration(seconds: 35));
+        } catch (e) {
+          errors.add('$modelId: $e');
+          if (attempt < 2) {
+            if (retryDelay > Duration.zero) {
+              await Future<void>.delayed(retryDelay);
+            }
+            continue;
+          }
+          break;
+        }
+
+        final status = response.statusCode;
+        if (status == 401 || status == 403) {
+          throw Exception('Your Gemini API key was rejected (HTTP $status). Check it in Settings.');
+        }
+        if (status == 503 || status == 429) {
+          errors.add('$modelId HTTP $status');
+          if (attempt < 2) {
+            if (retryDelay > Duration.zero) {
+              await Future<void>.delayed(retryDelay);
+            }
+            continue;
+          }
+          break;
+        }
+        if (status != 200) {
+          errors.add('$modelId HTTP $status');
+          break;
+        }
+
+        try {
+          final envelope = jsonDecode(response.body) as Map<String, dynamic>;
+          final candidates = envelope['candidates'] as List<dynamic>? ?? [];
+          if (candidates.isEmpty || candidates.first is! Map) break;
+          final first = Map<String, dynamic>.from(candidates.first as Map);
+          final content = first['content'] is Map
+              ? Map<String, dynamic>.from(first['content'] as Map)
+              : const <String, dynamic>{};
+          final parts = content['parts'] as List<dynamic>? ?? [];
+          final buffer = StringBuffer();
+          for (final rawPart in parts) {
+            if (rawPart is! Map) continue;
+            if (rawPart['thought'] == true) continue;
+            final t = rawPart['text']?.toString();
+            if (t != null && t.trim().isNotEmpty) {
+              if (buffer.isNotEmpty) buffer.write('\n');
+              buffer.write(t.trim());
+            }
+          }
+          final reply = buffer.toString().trim();
+          if (reply.isNotEmpty) {
+            return (reply: reply, usedLiveGemini: true, modelUsed: modelId);
+          }
+          break;
+        } catch (e) {
+          errors.add('$modelId parse: $e');
+          break;
+        }
+      }
+    }
+
+    throw Exception(
+      'Chip could not reach Gemini right now (${errors.isEmpty ? 'unknown error' : errors.last}).',
+    );
+  }
+
+  String _buildChipSystemPrompt({
+    required List<Recipe> savedRecipes,
+    Recipe? currentRecipe,
+  }) {
+    final recipeSummaries = savedRecipes.isEmpty
+        ? 'The user has not saved any recipes yet.'
+        : savedRecipes.take(15).map((r) {
+            final ings = r.ingredients
+                .take(10)
+                .map((i) => '${i.name} (${i.formattedAmount(scale: 1, useGrams: true)})')
+                .join(', ');
+            return '- ${r.title} (${r.totalMinutes} min, ${r.servings} ${r.servingUnit}): $ings';
+          }).join('\n');
+
+    final currentSection = currentRecipe == null
+        ? ''
+        : '''
+Currently open recipe:
+Title: ${currentRecipe.title}
+Servings: ${currentRecipe.servings} ${currentRecipe.servingUnit} | Prep: ${currentRecipe.prepMinutes}m | Cook: ${currentRecipe.cookMinutes}m
+Ingredients: ${currentRecipe.ingredients.map((i) => '${i.formattedAmount(scale: 1, useGrams: false)} (${i.grams?.round() ?? ''}g) ${i.name}').join('; ')}
+Steps: ${currentRecipe.steps.map((s) => '${s.stepNumber}. ${s.title}: ${s.instruction}').join(' | ')}
+Notes: ${currentRecipe.personalNotes}
+''';
+
+    return '''
+You are Chip, the warm, playful, super-helpful half-eaten chocolate chip cookie kitchen buddy inside the Mise recipe app.
+Keep answers concise, practical, and friendly (2-5 short sentences or crisp bullet points). Avoid robotic jargon or excessive emojis.
+
+You help the user with TWO areas:
+1. **Cooking & Baking:** Ingredient substitutions (with exact ratios), baking troubleshooting, scaling batches, metric gram conversions (°C & °F dual oven temps), flavor pairings, and specific questions about their saved or currently open recipes.
+2. **How to Use Mise:**
+   - **Import recipes:** Tap the terracotta `+` button in the bottom bar (or "Import Your First Recipe"), paste a TikTok, YouTube, or Instagram Reels link under "Video Link", or switch to "Paste Text" for notes/captions.
+   - **Change cover thumbnails:** Open any recipe and tap the camera icon in the top-right header (or "Change Cover" inside Edit Recipe) to scrub the video timeline, pick a preset frame (25%, 50%, 75%, 90%, Finished Dish), or upload a photo.
+   - **Metric & Scaling:** On any recipe page, toggle `0.5x / 1x / 2x` and switch between `Cups` and `Metric (g)`—inline step amounts update automatically.
+   - **Cook Mode, Timers & PiP:** Tap "Start Cooking" for focused step cards, one-tap auto-timers, "Show Me How" looping video clips, and the `PiP` button to float a mini countdown over your screen.
+   - **Background Push Alerts (iPhone):** Add Mise to your Home Screen via Safari Share -> Add to Home Screen, then open Settings -> "Enable Background Timer Alerts" (and test with "Test Notification").
+   - **Groceries:** Check off ingredients you already have on a recipe page, then tap "Add to List" to send remaining items to the Groceries tab organized by aisle.
+
+User's saved recipes (${savedRecipes.length} total):
+$recipeSummaries
+$currentSection
+''';
+  }
+
+  String _offlineChipReply(
+    String question, {
+    required List<Recipe> savedRecipes,
+    Recipe? currentRecipe,
+  }) {
+    final q = question.toLowerCase();
+    if (q.contains('how') && (q.contains('mise') || q.contains('use') || q.contains('app'))) {
+      return 'Here is a quick tour of Mise:\n'
+          '• Import: Tap the terracotta + button to save a TikTok, YouTube, or Reels link, or switch to Paste Text.\n'
+          '• Metric & Scaling: Toggle 0.5x / 1x / 2x and Cups / Metric (g) on any recipe.\n'
+          '• Cover Frame Editor: Tap the camera icon on a recipe to scrub the video and pick your favorite finished-dish frame.\n'
+          '• Background Timers: Add Mise to your Home Screen, then turn on Background Timer Alerts in Settings.';
+    }
+    if (q.contains('substit') || q.contains('swap') || q.contains('replace')) {
+      return 'Common kitchen swaps:\n'
+          '• Buttermilk (1 cup) -> 1 cup milk + 1 tbsp lemon juice or vinegar (rest 5 min).\n'
+          '• Unsalted butter (baking) -> equal weight neutral oil (use 3/4 amount) or vegan butter 1:1.\n'
+          '• Heavy cream -> full-fat coconut milk 1:1 or 3/4 cup milk + 1/4 cup melted butter.\n'
+          '• Add your Gemini API key in Settings for custom swaps tailored to your exact dish!';
+    }
+    if (q.contains('saved') || q.contains('recipe') || q.contains('tip')) {
+      if (currentRecipe != null) {
+        return 'For ${currentRecipe.title}, switch to Metric (g) on the recipe page for consistent results and tap Start Cooking to activate one-tap timers. Add your Gemini API key in Settings so I can give custom tips for every step!';
+      }
+      if (savedRecipes.isNotEmpty) {
+        final names = savedRecipes.take(3).map((r) => r.title).join(', ');
+        return 'You have ${savedRecipes.length} saved recipes (including $names). Open any recipe to scale portions, swap ingredients, or edit its video cover frame. Add your Gemini API key in Settings for live personalized coaching!';
+      }
+      return 'Your kitchen is ready for its first dish! Tap the terracotta + button to import a cooking video link or paste a recipe note, and add your Gemini API key in Settings so we can chat live.';
+    }
+    return 'I can help with substitutions, baking fixes, and using Mise! Add your Gemini API key in Settings -> Recipe Extraction Key to unlock live answers tailored to your recipes.';
+  }
+
   static const String _promptJsonContract = '''
 Return ONLY a valid JSON object (no markdown fences, no commentary) with this exact structure:
 {

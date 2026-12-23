@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../services/gemini_recipe_service.dart';
 import '../theme/app_theme.dart';
+import 'cookie_mascot.dart';
 
 /// Editorial shimmer skeleton loader with calm, understated step progress
 /// ("Reading link..." -> "Extracting ingredients..." -> "Structuring steps...").
@@ -56,13 +57,34 @@ class _ShimmerImportLoaderState extends State<ShimmerImportLoader>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                widget.currentStage.label,
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
+              Row(
+                children: [
+                  const CookieMascot(
+                    size: 56,
+                    pose: MascotPose.chef,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.currentStage.label,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Chip is organizing your recipe from ${widget.sourceLabel}',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 12),
               Row(
                 children: [
                   for (var i = 0; i < stages.length; i++) ...[

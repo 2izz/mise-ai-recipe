@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 
 import '../theme/app_theme.dart';
+import '../widgets/cookie_mascot.dart';
 
-/// Calm, editorial launch screen inspired by Mela and NYT Cooking.
+/// Warm, lively editorial splash screen featuring Chip the half-eaten chocolate
+/// chip cookie bouncing and blinking inside a soft warm glow.
 class SplashScreen extends StatefulWidget {
   final VoidCallback onFinished;
   final Duration duration;
@@ -10,7 +12,7 @@ class SplashScreen extends StatefulWidget {
   const SplashScreen({
     super.key,
     required this.onFinished,
-    this.duration = const Duration(milliseconds: 1400),
+    this.duration = const Duration(milliseconds: 1650),
   });
 
   @override
@@ -20,8 +22,10 @@ class SplashScreen extends StatefulWidget {
 class _SplashScreenState extends State<SplashScreen>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
-  late final Animation<double> _opacity;
-  late final Animation<double> _slide;
+  late final Animation<double> _mascotScale;
+  late final Animation<double> _textOpacity;
+  late final Animation<double> _textSlide;
+  late final Animation<double> _progress;
   bool _completed = false;
 
   @override
@@ -29,15 +33,25 @@ class _SplashScreenState extends State<SplashScreen>
     super.initState();
     _controller = AnimationController(vsync: this, duration: widget.duration);
 
-    _opacity = CurvedAnimation(
-      parent: _controller,
-      curve: const Interval(0.0, 0.45, curve: Curves.easeOutCubic),
-    );
-    _slide = Tween<double>(begin: 12, end: 0).animate(
+    _mascotScale = Tween<double>(begin: 0.72, end: 1.0).animate(
       CurvedAnimation(
         parent: _controller,
-        curve: const Interval(0.0, 0.5, curve: Curves.easeOutCubic),
+        curve: const Interval(0.0, 0.42, curve: Curves.easeOutBack),
       ),
+    );
+    _textOpacity = CurvedAnimation(
+      parent: _controller,
+      curve: const Interval(0.16, 0.50, curve: Curves.easeOutCubic),
+    );
+    _textSlide = Tween<double>(begin: 14, end: 0).animate(
+      CurvedAnimation(
+        parent: _controller,
+        curve: const Interval(0.16, 0.52, curve: Curves.easeOutCubic),
+      ),
+    );
+    _progress = CurvedAnimation(
+      parent: _controller,
+      curve: const Interval(0.18, 0.94, curve: Curves.easeInOutCubic),
     );
 
     _controller.addStatusListener((status) {
@@ -63,56 +77,98 @@ class _SplashScreenState extends State<SplashScreen>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
 
     return Scaffold(
+      backgroundColor: isDark ? AppTheme.charcoalBg : AppTheme.alabasterBg,
       body: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: _finish,
         child: Center(
-          child: AnimatedBuilder(
-            animation: _controller,
-            builder: (context, _) {
-              return Opacity(
-                opacity: _opacity.value.clamp(0.0, 1.0),
-                child: Transform.translate(
-                  offset: Offset(0, _slide.value),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 56,
-                        height: 56,
-                        decoration: AppTheme.editorialCard(
-                          context,
-                          radius: 16,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 40),
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, _) {
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // Chip bouncing & blinking inside a soft warm terracotta-cream glow
+                    ScaleTransition(
+                      scale: _mascotScale,
+                      child: Container(
+                        width: 156,
+                        height: 156,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          gradient: RadialGradient(
+                            colors: isDark
+                                ? [
+                                    AppTheme.terracottaDarkMode
+                                        .withValues(alpha: 0.22),
+                                    AppTheme.charcoalBg.withValues(alpha: 0.0),
+                                  ]
+                                : [
+                                    const Color(0xFFF5DFC6)
+                                        .withValues(alpha: 0.85),
+                                    AppTheme.alabasterBg.withValues(alpha: 0.0),
+                                  ],
+                          ),
                         ),
-                        child: Icon(
-                          Icons.restaurant_menu_rounded,
-                          size: 26,
-                          color: theme.colorScheme.primary,
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      Text(
-                        'Mise',
-                        style: theme.textTheme.displaySmall?.copyWith(
-                          fontSize: 38,
-                          letterSpacing: -1.0,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'YOUR KITCHEN NOTEBOOK',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          letterSpacing: 2.0,
-                          fontSize: 11,
+                        child: const Center(
+                          child: CookieMascot(
+                            size: 126,
+                            pose: MascotPose.happy,
+                          ),
                         ),
                       ),
-                    ],
-                  ),
-                ),
-              );
-            },
+                    ),
+                    const SizedBox(height: 14),
+                    Opacity(
+                      opacity: _textOpacity.value.clamp(0.0, 1.0),
+                      child: Transform.translate(
+                        offset: Offset(0, _textSlide.value),
+                        child: Column(
+                          children: [
+                            Text(
+                              'Mise',
+                              style: theme.textTheme.displaySmall?.copyWith(
+                                fontSize: 40,
+                                letterSpacing: -1.0,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'Preheating your kitchen...',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 24),
+                    // Subtle warm terracotta loading progress hairline
+                    SizedBox(
+                      width: 140,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(99),
+                        child: LinearProgressIndicator(
+                          value: _progress.value.clamp(0.06, 1.0),
+                          minHeight: 3.5,
+                          backgroundColor: AppTheme.hairline(context),
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            theme.colorScheme.primary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
           ),
         ),
       ),

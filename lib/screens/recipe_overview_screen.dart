@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 import '../models/recipe.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
+import '../widgets/chip_assistant_sheet.dart';
 import '../widgets/delete_recipe_dialog.dart';
 import '../widgets/inline_step_text.dart';
 import '../widgets/recipe_cover_art.dart';
@@ -118,7 +119,9 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
     final scaledServings = formatCompactNumber(recipe.servings * _scale);
 
     return Scaffold(
-      body: CustomScrollView(
+      body: Stack(
+        children: [
+          CustomScrollView(
         slivers: [
           // Hero Cover Header
           SliverAppBar(
@@ -779,6 +782,9 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
             ),
 
           const SliverToBoxAdapter(child: SizedBox(height: 120)),
+        ],
+      ),
+          PeekingChipOverlay(currentRecipe: recipe),
         ],
       ),
 

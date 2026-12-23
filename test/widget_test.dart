@@ -17,6 +17,7 @@ import 'package:mise_ai_recipe/services/local_storage_service.dart';
 import 'package:mise_ai_recipe/services/timer_manager.dart';
 import 'package:mise_ai_recipe/state/app_state.dart';
 import 'package:mise_ai_recipe/theme/app_theme.dart';
+import 'package:mise_ai_recipe/widgets/cookie_mascot.dart';
 import 'package:mise_ai_recipe/widgets/inline_step_text.dart';
 import 'package:mise_ai_recipe/widgets/recipe_cover_art.dart';
 import 'package:mise_ai_recipe/widgets/tactile_press.dart';
@@ -492,13 +493,16 @@ Instructions:
         );
         await tester.pump(const Duration(milliseconds: 300));
         expect(find.text('Mise'), findsOneWidget);
+        expect(find.text('Preheating your kitchen...'), findsOneWidget);
+        expect(find.byType(CookieMascot), findsOneWidget);
 
-        await tester.pump(const Duration(milliseconds: 1400));
+        await tester.pump(const Duration(milliseconds: 1700));
         await tester.pumpAndSettle();
 
-        // Clean empty state with single CTA
+        // Clean empty state with Chip mascot & single CTA
         expect(find.text('Your Kitchen Is Empty'), findsOneWidget);
         expect(find.text('Import Your First Recipe'), findsOneWidget);
+        expect(find.byType(CookieMascot), findsWidgets);
 
         // Open Import sheet and verify calm editorial copy (zero AI clichés)
         await tester.tap(find.text('Import Your First Recipe'));
@@ -836,6 +840,98 @@ Instructions:
         final updated = appState.getRecipeById(targetRecipe.id);
         expect(updated?.coverImageUrl, fakeDataUrl);
         expect(find.byType(RecipeCoverArt), findsWidgets);
+      },
+    );
+
+    testWidgets(
+      'peeking Chip mascot opens Ask Chip chat sheet with suggestion pills and answers via Gemini',
+      (tester) async {
+        tester.view.physicalSize = const Size(430, 932);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final mockClient = MockClient((request) async {
+          final url = request.url.toString();
+          if (url.contains('/v1beta/models?')) {
+            return http.Response(
+              jsonEncode({
+                'models': [
+                  {
+                    'name': 'models/gemini-3.5-flash-lite',
+                    'supportedGenerationMethods': ['generateContent'],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (url.contains('gemini-3.5-flash-lite:generateContent')) {
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'finishReason': 'STOP',
+                    'content': {
+                      'parts': [
+                        {
+                          'text': 'Swap 1 cup buttermilk with 1 cup milk plus 1 tbsp lemon juice and rest 5 minutes!',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response('not found', 404);
+        });
+
+        final appState = AppState(
+          geminiService: GeminiRecipeService(
+            client: mockClient,
+            retryDelay: Duration.zero,
+          ),
+        );
+        await tester.runAsync(() async {
+          await appState.initialize();
+          await appState.setGeminiApiKey('TEST_CHIP_KEY');
+        });
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MiseAiRecipeApp(
+            appState: appState,
+            showSplashOnStart: false,
+            enableAmbientAnimations: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Peeking Chip is visible along right edge & vertically draggable
+        final peekFinder = find.byKey(const Key('peeking_chip_button'));
+        expect(peekFinder, findsOneWidget);
+        await tester.drag(peekFinder, const Offset(0, -60));
+        await tester.pumpAndSettle();
+
+        // Tap peeking Chip to open "Ask Chip" bottom sheet
+        await tester.tap(peekFinder);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Ask Chip'), findsOneWidget);
+        expect(find.text('Substitutes for an ingredient'), findsOneWidget);
+        expect(find.text('Tips for my saved recipes'), findsOneWidget);
+        expect(find.text('How do I use Mise?'), findsOneWidget);
+
+        // Tap suggestion pill -> Gemini responds cleanly
+        await tester.tap(find.text('Substitutes for an ingredient'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Swap 1 cup buttermilk'),
+          findsOneWidget,
+        );
       },
     );
   });
