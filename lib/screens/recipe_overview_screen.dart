@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -5,11 +6,11 @@ import 'package:intl/intl.dart';
 import '../models/recipe.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
-import '../widgets/bouncy_tap.dart';
 import '../widgets/delete_recipe_dialog.dart';
 import '../widgets/inline_step_text.dart';
 import '../widgets/recipe_cover_art.dart';
 import '../widgets/substitution_sheet.dart';
+import '../widgets/tactile_press.dart';
 import '../widgets/thumbnail_picker_modal.dart';
 import 'cook_mode_screen.dart';
 import 'recipe_editor_screen.dart';
@@ -87,7 +88,7 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
     ScaffoldMessenger.of(context).clearSnackBars();
     HapticFeedback.mediumImpact();
     Navigator.of(context).push(
-      MaterialPageRoute<void>(
+      CupertinoPageRoute<void>(
         builder: (_) => CookModeScreen(
           recipeId: recipe.id,
           initialScale: _scale,
@@ -185,7 +186,7 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
                     icon: const Icon(Icons.edit_outlined, color: Colors.white),
                     onPressed: () {
                       Navigator.of(context).push(
-                        MaterialPageRoute<void>(
+                        CupertinoPageRoute<void>(
                           builder: (_) => RecipeEditorScreen(recipe: recipe),
                         ),
                       );
@@ -294,11 +295,16 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
                           ],
                         ),
                         const SizedBox(height: 8),
-                        Text(
-                          recipe.title,
-                          style: theme.textTheme.headlineMedium?.copyWith(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w800,
+                        Hero(
+                          tag: '${widget.heroTag ?? 'lib_recipe_cover_${recipe.id}'}_title',
+                          child: Material(
+                            type: MaterialType.transparency,
+                            child: Text(
+                              recipe.title,
+                              style: theme.textTheme.headlineMedium?.copyWith(
+                                color: Colors.white,
+                              ),
+                            ),
                           ),
                         ),
                       ],
@@ -364,7 +370,7 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
                   ),
                   const SizedBox(height: 12),
 
-                  // Emoji Category Pills
+                  // Editorial Category Tags
                   Wrap(
                     spacing: 6,
                     runSpacing: 6,
@@ -372,10 +378,10 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
                       for (final cat in recipe.categories)
                         Chip(
                           label: Text(
-                            '${AppTheme.categoryEmoji(cat)} $cat',
+                            cat,
                             style: const TextStyle(
                               fontSize: 12,
-                              fontWeight: FontWeight.w700,
+                              fontWeight: FontWeight.w500,
                             ),
                           ),
                           visualDensity: VisualDensity.compact,
@@ -462,15 +468,13 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
                                     label: 'Cups',
                                     selected: !useGrams,
                                     onTap: () {
-                                      HapticFeedback.selectionClick();
                                       setState(() => _useGramsOverride = false);
                                     },
                                   ),
                                   _UnitToggleButton(
-                                    label: 'Grams (g)',
+                                    label: 'Metric (g)',
                                     selected: useGrams,
                                     onTap: () {
-                                      HapticFeedback.selectionClick();
                                       setState(() => _useGramsOverride = true);
                                     },
                                   ),
@@ -792,25 +796,31 @@ class _RecipeOverviewScreenState extends State<RecipeOverviewScreen> {
             children: [
               Expanded(
                 flex: 5,
-                child: OutlinedButton.icon(
-                  onPressed: () => _addUncheckedToGrocery(context, recipe),
-                  icon: const Icon(Icons.shopping_basket_outlined, size: 18),
-                  label: Text(
-                    uncheckedCount == 0
-                        ? 'All Ready'
-                        : 'Add $uncheckedCount to List',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                child: TactilePress(
+                  onTap: () => _addUncheckedToGrocery(context, recipe),
+                  child: OutlinedButton.icon(
+                    onPressed: () => _addUncheckedToGrocery(context, recipe),
+                    icon: const Icon(Icons.shopping_basket_outlined, size: 18),
+                    label: Text(
+                      uncheckedCount == 0
+                          ? 'All Ready'
+                          : 'Add $uncheckedCount to List',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ),
               ),
               const SizedBox(width: 10),
               Expanded(
                 flex: 6,
-                child: FilledButton.icon(
-                  onPressed: () => _startCookMode(context, recipe),
-                  icon: const Icon(Icons.play_arrow_rounded, size: 22),
-                  label: const Text('Start Cooking'),
+                child: TactilePress(
+                  onTap: () => _startCookMode(context, recipe),
+                  child: FilledButton.icon(
+                    onPressed: () => _startCookMode(context, recipe),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 22),
+                    label: const Text('Start Cooking'),
+                  ),
                 ),
               ),
             ],
@@ -840,48 +850,46 @@ class _TactileIngredientTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
-    return AnimatedOpacity(
-      duration: const Duration(milliseconds: 220),
-      opacity: isChecked ? 0.56 : 1.0,
-      child: Material(
-        color: theme.colorScheme.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: BorderSide(
-            color: isChecked
+    return TactilePress(
+      onTap: onToggle,
+      child: AnimatedOpacity(
+        duration: const Duration(milliseconds: 200),
+        opacity: isChecked ? 0.52 : 1.0,
+        child: Container(
+          decoration: AppTheme.editorialCard(
+            context,
+            borderColor: isChecked
                 ? theme.colorScheme.secondary.withValues(alpha: 0.45)
-                : theme.colorScheme.outlineVariant,
+                : null,
+            radius: 14,
+            elevated: false,
           ),
-        ),
-        child: InkWell(
-          onTap: onToggle,
-          borderRadius: BorderRadius.circular(18),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             child: Row(
               children: [
                 // Animated Tactile Checkbox
                 AnimatedContainer(
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOutBack,
-                  width: 24,
-                  height: 24,
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOutCubic,
+                  width: 22,
+                  height: 22,
                   decoration: BoxDecoration(
                     color: isChecked
                         ? theme.colorScheme.secondary
                         : Colors.transparent,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(6),
                     border: Border.all(
                       color: isChecked
                           ? theme.colorScheme.secondary
                           : theme.colorScheme.outlineVariant,
-                      width: 1.8,
+                      width: 1.4,
                     ),
                   ),
                   child: isChecked
                       ? const Icon(
                           Icons.check_rounded,
-                          size: 16,
+                          size: 15,
                           color: Colors.white,
                         )
                       : null,
@@ -894,13 +902,13 @@ class _TactileIngredientTile extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       AnimatedDefaultTextStyle(
-                        duration: const Duration(milliseconds: 200),
+                        duration: const Duration(milliseconds: 180),
                         style: theme.textTheme.bodyMedium!.copyWith(
-                          fontWeight: FontWeight.w600,
+                          fontWeight: FontWeight.w500,
                           decoration: isChecked
                               ? TextDecoration.lineThrough
                               : TextDecoration.none,
-                          decorationThickness: 2,
+                          decorationThickness: 1.5,
                         ),
                         child: Text(ingredient.displayName),
                       ),
@@ -908,9 +916,9 @@ class _TactileIngredientTile extends StatelessWidget {
                         Text(
                           'Swapped for ${ingredient.name}',
                           style: TextStyle(
-                            fontSize: 11,
+                            fontSize: 11.5,
                             color: theme.colorScheme.primary,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: FontWeight.w500,
                           ),
                         )
                       else if (ingredient.prepNote != null &&
@@ -925,9 +933,9 @@ class _TactileIngredientTile extends StatelessWidget {
 
                 const SizedBox(width: 8),
 
-                // Dynamic Scaled / Gram Amount Pill
+                // Dynamic Scaled / Metric Amount
                 AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 200),
+                  duration: const Duration(milliseconds: 180),
                   child: Text(
                     amountText,
                     key: ValueKey(amountText),
@@ -937,7 +945,7 @@ class _TactileIngredientTile extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
 
                 // Tap-to-Substitute Icon Button
                 IconButton(
@@ -946,10 +954,10 @@ class _TactileIngredientTile extends StatelessWidget {
                   onPressed: onSubstitute,
                   icon: Icon(
                     Icons.swap_horiz_rounded,
-                    size: 19,
+                    size: 18,
                     color: ingredient.activeSubstitution != null
                         ? theme.colorScheme.primary
-                        : theme.colorScheme.onSurface.withValues(alpha: 0.48),
+                        : theme.colorScheme.onSurface.withValues(alpha: 0.42),
                   ),
                 ),
               ],
@@ -1025,39 +1033,30 @@ class _ScaleChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return BouncyTap(
-      pressedScale: 0.92,
+    return TactilePress(
       onTap: onTap,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutBack,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
           color: selected
               ? theme.colorScheme.primary
               : theme.colorScheme.surface,
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(10),
           border: Border.all(
             color: selected
-                ? AppTheme.coralDeep
-                : theme.colorScheme.outlineVariant,
-            width: 1.4,
+                ? theme.colorScheme.primary
+                : AppTheme.hairline(context),
+            width: 0.5,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: selected
-                  ? AppTheme.coralDeep
-                  : AppTheme.cardBottomLip(context),
-              offset: const Offset(0, 2.5),
-              blurRadius: 0,
-            ),
-          ],
         ),
         child: Text(
           label,
           style: TextStyle(
             fontSize: 12.5,
-            fontWeight: FontWeight.w800,
+            fontWeight: FontWeight.w600,
+            fontFeatures: const [FontFeature.tabularFigures()],
             color: selected
                 ? theme.colorScheme.onPrimary
                 : theme.colorScheme.onSurface,
@@ -1082,25 +1081,26 @@ class _UnitToggleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return GestureDetector(
+    return TactilePress(
       onTap: onTap,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
           color: selected
               ? theme.colorScheme.primary
               : Colors.transparent,
-          borderRadius: BorderRadius.circular(9),
+          borderRadius: BorderRadius.circular(8),
         ),
         child: Text(
           label,
           style: TextStyle(
             fontSize: 12,
-            fontWeight: FontWeight.w700,
+            fontWeight: FontWeight.w600,
             color: selected
                 ? theme.colorScheme.onPrimary
-                : theme.colorScheme.onSurface.withValues(alpha: 0.7),
+                : theme.colorScheme.onSurface.withValues(alpha: 0.68),
           ),
         ),
       ),

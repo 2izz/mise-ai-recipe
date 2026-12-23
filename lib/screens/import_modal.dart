@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -6,17 +7,17 @@ import '../services/gemini_recipe_service.dart';
 import '../services/share_intent_service.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
-import '../widgets/bouncy_tap.dart';
 import '../widgets/recipe_cover_art.dart';
 import '../widgets/shimmer_import_loader.dart';
+import '../widgets/tactile_press.dart';
 import 'recipe_editor_screen.dart';
 import 'recipe_overview_screen.dart';
 
-/// Multi-source AI Recipe Importer modal supporting:
-/// 1) Video Link / Share Import (TikTok, YouTube, Instagram Reels)
-/// 2) Raw Messy Text Paste Import (notes, blogs, messages)
-/// Features bouncy entrance physics, animated Shimmer Loader with bouncing
-/// ingredients, and seamless handoff to the Post-Import Editor or Overview.
+/// Multi-source recipe importer sheet supporting:
+/// 1) Video Link (TikTok, YouTube, Instagram Reels)
+/// 2) Paste Text (notes, blogs, messages)
+/// Validates links before network requests, never fabricates fake fallback
+/// recipes, and preserves user input with crisp inline error feedback.
 Future<void> showRecipeImportModal(
   BuildContext context, {
   String? initialSharedPayload,
@@ -27,12 +28,12 @@ Future<void> showRecipeImportModal(
     useSafeArea: true,
     showDragHandle: true,
     sheetAnimationStyle: const AnimationStyle(
-      duration: Duration(milliseconds: 400),
-      reverseDuration: Duration(milliseconds: 240),
+      duration: Duration(milliseconds: 320),
+      reverseDuration: Duration(milliseconds: 220),
     ),
     backgroundColor: Theme.of(context).colorScheme.surface,
     shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
     ),
     builder: (ctx) => _ImportModalBody(
       initialSharedPayload: initialSharedPayload,
@@ -50,13 +51,16 @@ class _ImportModalBody extends StatefulWidget {
 }
 
 class _ImportModalBodyState extends State<_ImportModalBody> {
-  int _tabIndex = 0; // 0 = Video Link, 1 = Raw Text
+  int _tabIndex = 0; // 0 = Video Link, 1 = Paste Text
   final _urlCtrl = TextEditingController();
   final _textCtrl = TextEditingController();
 
   bool _isExtracting = false;
   ImportStage _stage = ImportStage.readingTranscript;
   RecipeImportResult? _result;
+  String? _inlineError;
+  String? _errorDetail;
+  bool _suggestPasteText = false;
   String? _clipboardUrl;
 
   @override
@@ -95,51 +99,88 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
   Future<void> _runExtraction() async {
     final app = AppStateScope.read(context);
     final input = _tabIndex == 0 ? _urlCtrl.text.trim() : _textCtrl.text.trim();
-    if (input.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            _tabIndex == 0
-                ? 'Paste a TikTok, YouTube, or Instagram Reels link first.'
-                : 'Paste a recipe note or blog text first.',
-          ),
-        ),
-      );
+
+    // Upfront client-side validation before any network call
+    if (_tabIndex == 0) {
+      final urlErr = GeminiRecipeService.validateVideoUrl(input);
+      if (urlErr != null) {
+        HapticFeedback.lightImpact();
+        setState(() {
+          _inlineError = urlErr;
+          _errorDetail = null;
+          _suggestPasteText = true;
+          _result = null;
+        });
+        return;
+      }
+    } else if (input.length < 12) {
+      HapticFeedback.lightImpact();
+      setState(() {
+        _inlineError = 'Paste a recipe with ingredients and instructions to format it.';
+        _errorDetail = null;
+        _suggestPasteText = false;
+        _result = null;
+      });
       return;
     }
 
     FocusScope.of(context).unfocus();
-    HapticFeedback.mediumImpact();
+    HapticFeedback.lightImpact();
 
     setState(() {
       _isExtracting = true;
       _result = null;
+      _inlineError = null;
+      _errorDetail = null;
+      _suggestPasteText = false;
       _stage = ImportStage.readingTranscript;
     });
 
-    final result = _tabIndex == 0
-        ? await app.geminiService.importFromVideoUrl(
-            url: input,
-            apiKey: app.geminiApiKey,
-            backendUrl: app.backendUrl,
-            onStageChanged: (stage) {
-              if (mounted) setState(() => _stage = stage);
-            },
-          )
-        : await app.geminiService.importFromRawText(
-            rawText: input,
-            apiKey: app.geminiApiKey,
-            onStageChanged: (stage) {
-              if (mounted) setState(() => _stage = stage);
-            },
-          );
+    try {
+      final result = _tabIndex == 0
+          ? await app.geminiService.importFromVideoUrl(
+              url: input,
+              apiKey: app.geminiApiKey,
+              backendUrl: app.backendUrl,
+              onStageChanged: (stage) {
+                if (mounted) setState(() => _stage = stage);
+              },
+            )
+          : await app.geminiService.importFromRawText(
+              rawText: input,
+              apiKey: app.geminiApiKey,
+              onStageChanged: (stage) {
+                if (mounted) setState(() => _stage = stage);
+              },
+            );
 
-    if (!mounted) return;
-    HapticFeedback.lightImpact();
-    setState(() {
-      _isExtracting = false;
-      _result = result;
-    });
+      if (!mounted) return;
+      HapticFeedback.lightImpact();
+      setState(() {
+        _isExtracting = false;
+        _result = result;
+      });
+    } on RecipeImportException catch (e) {
+      if (!mounted) return;
+      HapticFeedback.lightImpact();
+      setState(() {
+        _isExtracting = false;
+        _result = null;
+        _inlineError = e.message;
+        _errorDetail = e.technicalDetail;
+        _suggestPasteText = e.suggestPasteText;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      HapticFeedback.lightImpact();
+      setState(() {
+        _isExtracting = false;
+        _result = null;
+        _inlineError = GeminiRecipeService.defaultLinkErrorMessage;
+        _errorDetail = null;
+        _suggestPasteText = _tabIndex == 0;
+      });
+    }
   }
 
   Future<void> _saveAndOpen({required bool openEditor}) async {
@@ -154,39 +195,22 @@ class _ImportModalBodyState extends State<_ImportModalBody> {
 
     if (openEditor) {
       nav.push(
-        MaterialPageRoute<void>(
+        CupertinoPageRoute<void>(
           builder: (_) => RecipeEditorScreen(recipe: extracted),
         ),
       );
     } else {
       nav.push(
-        MaterialPageRoute<void>(
+        CupertinoPageRoute<void>(
           builder: (_) => RecipeOverviewScreen(recipeId: extracted.id),
         ),
       );
     }
   }
 
-  static const _sampleMessyText = '''
-Grandma's 15-Min Lemon Garlic Butter Pasta (serves 2)
-Ingredients:
-- 8 oz spaghetti
-- 3 tbsp unsalted butter
-- 4 cloves garlic minced
-- 1/2 cup grated parmesan cheese
-- 2 tbsp fresh lemon juice
-- 1/4 cup heavy cream
-
-Instructions:
-1. Boil spaghetti in salted water for 9 minutes until al dente, save a mug of pasta water.
-2. Melt butter in a skillet and saute garlic for 1 minute until fragrant.
-3. Stir in heavy cream and simmer for 2 minutes, then toss with spaghetti, parmesan, and lemon juice until glossy.
-''';
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final app = AppStateScope.of(context);
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
     return Padding(
@@ -196,60 +220,46 @@ Instructions:
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Header
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.primary.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Icon(
-                    Icons.auto_awesome_rounded,
-                    color: theme.colorScheme.primary,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('Smart AI Importer', style: theme.textTheme.headlineSmall),
-                      Text(
-                        app.hasGeminiKey
-                            ? 'Connected to Gemini 3.5 Flash-Lite Structured Output'
-                            : 'Offline Smart Extractor ready • Add Gemini key in Settings',
-                        style: theme.textTheme.bodySmall,
-                      ),
-                    ],
-                  ),
-                ),
-              ],
+            // Editorial Header
+            Text('Import Recipe', style: theme.textTheme.headlineMedium),
+            const SizedBox(height: 4),
+            Text(
+              'Save from a cooking video link or paste recipe notes.',
+              style: theme.textTheme.bodySmall,
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 18),
 
             // Segmented mode switcher
             if (!_isExtracting && _result == null) ...[
               Container(
-                padding: const EdgeInsets.all(4),
+                padding: const EdgeInsets.all(3),
                 decoration: BoxDecoration(
                   color: theme.colorScheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(16),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: AppTheme.hairline(context),
+                    width: 0.5,
+                  ),
                 ),
                 child: Row(
                   children: [
                     _SegmentButton(
-                      label: 'Video Link / Share',
-                      icon: Icons.play_circle_outline_rounded,
+                      label: 'Video Link',
                       selected: _tabIndex == 0,
-                      onTap: () => setState(() => _tabIndex = 0),
+                      onTap: () => setState(() {
+                        _tabIndex = 0;
+                        _inlineError = null;
+                        _errorDetail = null;
+                      }),
                     ),
                     _SegmentButton(
-                      label: 'Paste Raw Text',
-                      icon: Icons.notes_rounded,
+                      label: 'Paste Text',
                       selected: _tabIndex == 1,
-                      onTap: () => setState(() => _tabIndex = 1),
+                      onTap: () => setState(() {
+                        _tabIndex = 1;
+                        _inlineError = null;
+                        _errorDetail = null;
+                      }),
                     ),
                   ],
                 ),
@@ -258,22 +268,38 @@ Instructions:
 
               if (_tabIndex == 0) _buildVideoTab(theme) else _buildTextTab(theme),
 
+              if (_inlineError != null) ...[
+                const SizedBox(height: 12),
+                _InlineErrorBanner(
+                  message: _inlineError!,
+                  detail: _errorDetail,
+                  showSwitchToPaste: _suggestPasteText && _tabIndex == 0,
+                  onSwitchToPaste: () {
+                    setState(() {
+                      _tabIndex = 1;
+                      _inlineError = null;
+                      _errorDetail = null;
+                    });
+                  },
+                ),
+              ],
+
               const SizedBox(height: 18),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: _runExtraction,
-                  icon: const Icon(Icons.auto_awesome_rounded),
-                  label: Text(
-                    _tabIndex == 0
-                        ? 'Extract Recipe & Timestamps'
-                        : 'Format & Convert to Grams',
+              TactilePress(
+                onTap: _runExtraction,
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: _runExtraction,
+                    child: Text(
+                      _tabIndex == 0 ? 'Import Recipe' : 'Format Recipe',
+                    ),
                   ),
                 ),
               ),
             ],
 
-            // Animated Shimmer Loader during extraction
+            // Smooth Editorial Shimmer Skeleton Loader during extraction
             if (_isExtracting)
               ShimmerImportLoader(
                 currentStage: _stage,
@@ -291,42 +317,46 @@ Instructions:
   }
 
   Widget _buildVideoTab(ThemeData theme) {
-    final detectedPlatform = _urlCtrl.text.trim().isEmpty
-        ? null
-        : RecipeSourceTypeX.detectFromUrl(_urlCtrl.text);
+    final hasError = _inlineError != null;
+    final errorBorder = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(14),
+      borderSide: BorderSide(color: theme.colorScheme.error, width: 1.5),
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (_clipboardUrl != null) ...[
-          InkWell(
+          TactilePress(
             onTap: () {
               setState(() {
                 _urlCtrl.text = _clipboardUrl!;
                 _clipboardUrl = null;
+                _inlineError = null;
               });
             },
-            borderRadius: BorderRadius.circular(14),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primary.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: theme.colorScheme.primary.withValues(alpha: 0.35),
-                ),
+              decoration: AppTheme.editorialCard(
+                context,
+                color: theme.colorScheme.surfaceContainerHighest,
+                radius: 12,
+                elevated: false,
               ),
               child: Row(
                 children: [
-                  Icon(Icons.content_paste_go_rounded,
-                      size: 18, color: theme.colorScheme.primary),
+                  Icon(
+                    Icons.content_paste_rounded,
+                    size: 16,
+                    color: theme.colorScheme.primary,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Paste copied link: $_clipboardUrl',
+                      'Paste link from clipboard',
                       style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.primary,
-                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.onSurface,
+                        fontWeight: FontWeight.w600,
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -339,119 +369,67 @@ Instructions:
           const SizedBox(height: 10),
         ],
         TextField(
+          key: const Key('import_video_url_field'),
           controller: _urlCtrl,
-          onChanged: (_) => setState(() {}),
+          onChanged: (_) {
+            if (_inlineError != null) {
+              setState(() {
+                _inlineError = null;
+                _errorDetail = null;
+              });
+            }
+          },
           keyboardType: TextInputType.url,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => _runExtraction(),
           decoration: InputDecoration(
-            labelText: 'TikTok, YouTube, or Instagram Reels URL',
-            hintText: 'https://www.tiktok.com/@chef/video/…',
-            prefixIcon: const Icon(Icons.link_rounded),
-            suffixIcon: detectedPlatform != null
-                ? Padding(
-                    padding: const EdgeInsets.only(right: 10),
-                    child: Chip(
-                      label: Text(
-                        detectedPlatform.shortBadge,
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                  )
-                : null,
+            labelText: 'Recipe video URL',
+            hintText: 'https://www.tiktok.com/... or YouTube / Reels link',
+            prefixIcon: Icon(
+              Icons.link_rounded,
+              color: hasError ? theme.colorScheme.error : null,
+            ),
+            enabledBorder: hasError ? errorBorder : null,
+            focusedBorder: hasError ? errorBorder : null,
           ),
         ),
-        const SizedBox(height: 12),
-        Text(
-          'Try a sample social video link:',
-          style: theme.textTheme.labelMedium,
-        ),
         const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            ActionChip(
-              avatar: const Icon(Icons.music_note_rounded, size: 15),
-              label: const Text('TikTok: Chili Oil Noodles'),
-              onPressed: () {
-                setState(() {
-                  _urlCtrl.text =
-                      'https://www.tiktok.com/@noodle.lab/video/7402918471234';
-                });
-              },
-            ),
-            ActionChip(
-              avatar: const Icon(Icons.camera_alt_outlined, size: 15),
-              label: const Text('Reels: Vodka Rigatoni'),
-              onPressed: () {
-                setState(() {
-                  _urlCtrl.text = 'https://www.instagram.com/reel/C9VodkaRigatoni/';
-                });
-              },
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Builder(
-          builder: (context) {
-            final app = AppStateScope.of(context);
-            return Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHighest
-                    .withValues(alpha: 0.65),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: theme.colorScheme.outlineVariant),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.dns_outlined,
-                    size: 15,
-                    color: theme.colorScheme.primary,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Extractor: ${app.backendUrl}/extract-video',
-                      style: theme.textTheme.bodySmall?.copyWith(fontSize: 11.5),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
+        Text(
+          'Supports public TikTok, YouTube, and Instagram Reels links.',
+          style: theme.textTheme.bodySmall,
         ),
       ],
     );
   }
 
   Widget _buildTextTab(ThemeData theme) {
+    final hasError = _inlineError != null;
+    final errorBorder = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(14),
+      borderSide: BorderSide(color: theme.colorScheme.error, width: 1.5),
+    );
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         TextField(
+          key: const Key('import_raw_text_field'),
           controller: _textCtrl,
+          onChanged: (_) {
+            if (_inlineError != null) {
+              setState(() {
+                _inlineError = null;
+                _errorDetail = null;
+              });
+            }
+          },
           minLines: 6,
           maxLines: 10,
-          decoration: const InputDecoration(
-            hintText:
-                'Paste messy notes, blog recipes, or WhatsApp messages here…\nMise AI will extract gram weights, inline amounts, and step timers.',
+          decoration: InputDecoration(
+            hintText: 'Paste a recipe caption, note, or ingredients and steps...',
             alignLabelWithHint: true,
-          ),
-        ),
-        const SizedBox(height: 10),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton.icon(
-            onPressed: () {
-              setState(() => _textCtrl.text = _sampleMessyText.trim());
-            },
-            icon: const Icon(Icons.description_outlined, size: 16),
-            label: const Text('Load Messy Text Example'),
+            enabledBorder: hasError ? errorBorder : null,
+            focusedBorder: hasError ? errorBorder : null,
           ),
         ),
       ],
@@ -461,105 +439,20 @@ Instructions:
   Widget _buildResultPreview(ThemeData theme) {
     final result = _result!;
     final recipe = result.recipe;
-    final timerCount = recipe.steps.fold<int>(0, (s, step) => s + step.timers.length);
-    final clipCount = recipe.steps.where((s) => s.timestamp != null).length;
-    final isWarningFallback = !result.usedLiveGemini;
-
-    final bannerBg = isWarningFallback
-        ? (result.wasPlatformBlocked
-            ? AppTheme.coral.withValues(alpha: 0.14)
-            : const Color(0xFFF59E0B).withValues(alpha: 0.16))
-        : theme.colorScheme.secondary.withValues(alpha: 0.14);
-    final bannerBorder = isWarningFallback
-        ? (result.wasPlatformBlocked
-            ? AppTheme.coral.withValues(alpha: 0.45)
-            : const Color(0xFFD97706).withValues(alpha: 0.45))
-        : theme.colorScheme.secondary.withValues(alpha: 0.35);
-    final bannerIcon = isWarningFallback
-        ? (result.wasPlatformBlocked
-            ? Icons.error_outline_rounded
-            : Icons.warning_amber_rounded)
-        : Icons.check_circle_rounded;
-    final bannerColor = isWarningFallback
-        ? (result.wasPlatformBlocked
-            ? AppTheme.coralDeep
-            : const Color(0xFFD97706))
-        : theme.colorScheme.secondary;
+    final timerCount =
+        recipe.steps.fold<int>(0, (s, step) => s + step.effectiveTimers.length);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: bannerBg,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: bannerBorder),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(bannerIcon, color: bannerColor, size: 22),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (isWarningFallback)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 2),
-                            child: Text(
-                              result.wasPlatformBlocked
-                                  ? 'Platform Blocked Video Extraction'
-                                  : 'Offline Fallback Preview',
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                color: bannerColor,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                        Text(
-                          result.statusNote,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurface,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              if (isWarningFallback && _tabIndex == 0) ...[
-                const SizedBox(height: 10),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton.icon(
-                    onPressed: () {
-                      setState(() {
-                        _result = null;
-                        _tabIndex = 1;
-                      });
-                    },
-                    icon: const Icon(Icons.notes_rounded, size: 16),
-                    label: const Text('Paste Caption in Text Import'),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        Card(
+          decoration: AppTheme.editorialCard(context, radius: 16),
           clipBehavior: Clip.antiAlias,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               SizedBox(
-                height: 136,
+                height: 156,
                 width: double.infinity,
                 child: Stack(
                   fit: StackFit.expand,
@@ -571,9 +464,8 @@ Instructions:
                       bottom: 12,
                       child: Text(
                         recipe.title,
-                        style: theme.textTheme.titleLarge?.copyWith(
+                        style: theme.textTheme.headlineSmall?.copyWith(
                           color: Colors.white,
-                          fontWeight: FontWeight.w800,
                         ),
                       ),
                     ),
@@ -585,44 +477,39 @@ Instructions:
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        _StatTag(
-                          icon: Icons.schedule_rounded,
-                          label: '${recipe.totalMinutes} min',
-                        ),
-                        _StatTag(
-                          icon: Icons.scale_rounded,
-                          label: '${recipe.ingredients.length} ingredients (g ready)',
-                        ),
-                        _StatTag(
-                          icon: Icons.timer_outlined,
-                          label: '$timerCount auto-timers',
-                        ),
-                        if (clipCount > 0)
-                          _StatTag(
-                            icon: Icons.movie_outlined,
-                            label: '$clipCount video clips',
-                          ),
-                      ],
+                    Text(
+                      '${recipe.totalMinutes} min · ${recipe.ingredients.length} ingredients · ${recipe.steps.length} steps${timerCount > 0 ? ' · $timerCount timers' : ''}',
+                      style: AppTheme.tabular(theme.textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w500,
+                      )),
                     ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        for (final cat in recipe.categories)
-                          Chip(
-                            label: Text(
-                              '${AppTheme.categoryEmoji(cat)} $cat',
-                              style: const TextStyle(fontSize: 11.5),
+                    if (recipe.categories.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final cat in recipe.categories)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.surfaceContainerHighest,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                cat,
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
                             ),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                      ],
-                    ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -633,19 +520,23 @@ Instructions:
         Row(
           children: [
             Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () => _saveAndOpen(openEditor: true),
-                icon: const Icon(Icons.edit_outlined, size: 18),
-                label: const Text('Edit Details'),
+              child: TactilePress(
+                onTap: () => _saveAndOpen(openEditor: true),
+                child: OutlinedButton(
+                  onPressed: () => _saveAndOpen(openEditor: true),
+                  child: const Text('Edit Details'),
+                ),
               ),
             ),
             const SizedBox(width: 10),
             Expanded(
               flex: 2,
-              child: FilledButton.icon(
-                onPressed: () => _saveAndOpen(openEditor: false),
-                icon: const Icon(Icons.bookmark_added_rounded, size: 18),
-                label: const Text('Save & Open Recipe'),
+              child: TactilePress(
+                onTap: () => _saveAndOpen(openEditor: false),
+                child: FilledButton(
+                  onPressed: () => _saveAndOpen(openEditor: false),
+                  child: const Text('Save Recipe'),
+                ),
               ),
             ),
           ],
@@ -655,15 +546,95 @@ Instructions:
   }
 }
 
+class _InlineErrorBanner extends StatelessWidget {
+  final String message;
+  final String? detail;
+  final bool showSwitchToPaste;
+  final VoidCallback onSwitchToPaste;
+
+  const _InlineErrorBanner({
+    required this.message,
+    this.detail,
+    required this.showSwitchToPaste,
+    required this.onSwitchToPaste,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final errColor = theme.colorScheme.error;
+
+    return Container(
+      key: const Key('import_inline_error_banner'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: errColor.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: errColor.withValues(alpha: 0.35), width: 0.8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.error_outline_rounded, color: errColor, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  message,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: errColor,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (detail != null &&
+              detail!.trim().isNotEmpty &&
+              detail!.trim() != message.trim()) ...[
+            const SizedBox(height: 4),
+            Padding(
+              padding: const EdgeInsets.only(left: 26),
+              child: Text(
+                detail!,
+                style: theme.textTheme.bodySmall?.copyWith(fontSize: 11.5),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+          if (showSwitchToPaste) ...[
+            const SizedBox(height: 6),
+            Padding(
+              padding: const EdgeInsets.only(left: 26),
+              child: GestureDetector(
+                onTap: onSwitchToPaste,
+                child: Text(
+                  'Switch to Paste Text',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: theme.colorScheme.primary,
+                    decoration: TextDecoration.underline,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _SegmentButton extends StatelessWidget {
   final String label;
-  final IconData icon;
   final bool selected;
   final VoidCallback onTap;
 
   const _SegmentButton({
     required this.label,
-    required this.icon,
     required this.selected,
     required this.onTap,
   });
@@ -672,84 +643,39 @@ class _SegmentButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Expanded(
-      child: BouncyTap(
-        pressedScale: 0.95,
+      child: TactilePress(
         onTap: onTap,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 240),
-          curve: Curves.easeOutBack,
-          padding: const EdgeInsets.symmetric(vertical: 10),
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(vertical: 9),
           decoration: BoxDecoration(
             color: selected ? theme.colorScheme.surface : Colors.transparent,
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(9),
             boxShadow: selected
                 ? [
                     BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.06),
+                      color: Colors.black.withValues(alpha: 0.05),
                       blurRadius: 6,
                       offset: const Offset(0, 2),
                     ),
                   ]
                 : null,
           ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  icon,
-                  size: 16,
-                  color: selected
-                      ? theme.colorScheme.primary
-                      : theme.colorScheme.onSurface.withValues(alpha: 0.55),
-                ),
-                const SizedBox(width: 5),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                      color: selected
-                          ? theme.colorScheme.onSurface
-                          : theme.colorScheme.onSurface.withValues(alpha: 0.6),
-                    ),
-                  ),
-                ),
-              ],
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: selected
+                  ? theme.colorScheme.onSurface
+                  : theme.colorScheme.onSurface.withValues(alpha: 0.58),
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _StatTag extends StatelessWidget {
-  final IconData icon;
-  final String label;
-
-  const _StatTag({required this.icon, required this.label});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 13, color: theme.colorScheme.primary),
-          const SizedBox(width: 5),
-          Text(label, style: theme.textTheme.labelMedium),
-        ],
       ),
     );
   }

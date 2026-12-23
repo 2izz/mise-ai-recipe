@@ -4,29 +4,17 @@ import 'package:flutter/services.dart';
 import '../models/grocery_item.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
-import '../widgets/bouncy_tap.dart';
-import '../widgets/kawaii_doodles.dart';
+import '../widgets/tactile_press.dart';
 
 class GroceryListScreen extends StatelessWidget {
   const GroceryListScreen({super.key});
-
-  String _aisleEmoji(String aisle) {
-    final a = aisle.toLowerCase();
-    if (a.contains('produce')) return '🥕';
-    if (a.contains('meat') || a.contains('seafood')) return '🥩';
-    if (a.contains('dairy')) return '🥛';
-    if (a.contains('baking')) return '🧁';
-    if (a.contains('spice')) return '🧂';
-    if (a.contains('international')) return '🥢';
-    return '🥫';
-  }
 
   Future<void> _showAddItemDialog(BuildContext context) async {
     final nameCtrl = TextEditingController();
     final amtCtrl = TextEditingController(text: '1');
     String aisle = 'Produce';
 
-    final aisles = [
+    const aisles = [
       'Produce',
       'Meat & Seafood',
       'Dairy',
@@ -40,8 +28,8 @@ class GroceryListScreen extends StatelessWidget {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setState) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
-          title: const Text('Add Grocery Item 🧺'),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Text('Add Grocery Item'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -61,7 +49,7 @@ class GroceryListScreen extends StatelessWidget {
                 decoration: const InputDecoration(labelText: 'Aisle'),
                 items: [
                   for (final a in aisles)
-                    DropdownMenuItem(value: a, child: Text('${_aisleEmoji(a)} $a')),
+                    DropdownMenuItem(value: a, child: Text(a)),
                 ],
                 onChanged: (v) {
                   if (v != null) setState(() => aisle = v);
@@ -109,23 +97,21 @@ class GroceryListScreen extends StatelessWidget {
       slivers: [
         SliverToBoxAdapter(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
             child: Row(
               children: [
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        'MARKET BASKET 🧺',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          letterSpacing: 1.1,
-                          fontWeight: FontWeight.w800,
-                          color: theme.colorScheme.primary,
+                      Text('Groceries', style: theme.textTheme.displaySmall),
+                      if (items.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '${app.uncheckedGroceryCount} remaining',
+                          style: AppTheme.tabular(theme.textTheme.bodySmall),
                         ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text('Grocery List', style: theme.textTheme.displaySmall),
+                      ],
                     ],
                   ),
                 ),
@@ -137,20 +123,16 @@ class GroceryListScreen extends StatelessWidget {
                     },
                     child: const Text('Clear Done'),
                   ),
-                BouncyTap(
+                TactilePress(
                   onTap: () => _showAddItemDialog(context),
                   child: Container(
-                    width: 42,
-                    height: 42,
-                    decoration: AppTheme.bentoDecoration(
-                      context,
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
                       color: theme.colorScheme.primary,
-                      borderColor: AppTheme.coralDeep,
-                      lipColor: AppTheme.coralDeep,
-                      radius: 16,
-                      bottomDepth: 3,
+                      borderRadius: BorderRadius.circular(12),
                     ),
-                    child: const Icon(Icons.add_rounded, color: Colors.white),
+                    child: const Icon(Icons.add_rounded, color: Colors.white, size: 21),
                   ),
                 ),
               ],
@@ -161,30 +143,35 @@ class GroceryListScreen extends StatelessWidget {
           SliverFillRemaining(
             hasScrollBody: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(32, 16, 32, 120),
+              padding: const EdgeInsets.fromLTRB(32, 24, 32, 120),
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  const KawaiiEmptyDoodle(
-                    kind: DoodleKind.emptyBasket,
-                    size: 124,
+                  Container(
+                    width: 60,
+                    height: 60,
+                    decoration: AppTheme.editorialCard(context, radius: 18),
+                    child: Icon(
+                      Icons.shopping_bag_outlined,
+                      size: 26,
+                      color: theme.colorScheme.primary,
+                    ),
                   ),
-                  const SizedBox(height: 14),
-                  Text('Your basket is cozy & empty!',
+                  const SizedBox(height: 18),
+                  Text('Your Grocery List Is Empty',
                       style: theme.textTheme.headlineSmall),
                   const SizedBox(height: 6),
                   Text(
-                    'Open any recipe and tap "Add to List" for unchecked ingredients, or toss an item in manually.',
+                    'Add unchecked ingredients from any recipe or add items manually.',
                     style: theme.textTheme.bodySmall,
                     textAlign: TextAlign.center,
                   ),
-                  const SizedBox(height: 18),
-                  BouncyTap(
+                  const SizedBox(height: 20),
+                  TactilePress(
                     onTap: () => _showAddItemDialog(context),
-                    child: FilledButton.icon(
+                    child: FilledButton(
                       onPressed: () => _showAddItemDialog(context),
-                      icon: const Icon(Icons.add_rounded),
-                      label: const Text('Add Grocery Item'),
+                      child: const Text('Add Grocery Item'),
                     ),
                   ),
                 ],
@@ -193,23 +180,23 @@ class GroceryListScreen extends StatelessWidget {
           )
         else
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(18, 4, 18, 128),
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 128),
             sliver: SliverList(
               delegate: SliverChildListDelegate([
                 for (final aisle in aisles) ...[
                   Padding(
-                    padding: const EdgeInsets.only(top: 12, bottom: 8, left: 4),
+                    padding: const EdgeInsets.only(top: 14, bottom: 8, left: 2),
                     child: Text(
-                      '${_aisleEmoji(aisle)}  ${aisle.toUpperCase()}',
+                      aisle.toUpperCase(),
                       style: theme.textTheme.labelMedium?.copyWith(
-                        letterSpacing: 0.9,
-                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.0,
+                        fontSize: 11,
                       ),
                     ),
                   ),
                   for (final item in grouped[aisle]!)
                     Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.only(bottom: 8),
                       child: Dismissible(
                         key: ValueKey(item.id),
                         direction: DismissDirection.endToStart,
@@ -218,25 +205,24 @@ class GroceryListScreen extends StatelessWidget {
                           alignment: Alignment.centerRight,
                           padding: const EdgeInsets.only(right: 20),
                           decoration: BoxDecoration(
-                            color: AppTheme.coral.withValues(alpha: 0.18),
-                            borderRadius: BorderRadius.circular(22),
+                            color: theme.colorScheme.error.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(14),
                           ),
-                          child: const Icon(
+                          child: Icon(
                             Icons.delete_outline_rounded,
-                            color: AppTheme.coral,
+                            color: theme.colorScheme.error,
                           ),
                         ),
-                        child: BouncyTap(
-                          pressedScale: 0.98,
+                        child: TactilePress(
                           onTap: () => app.toggleGroceryItem(item.id),
                           child: AnimatedOpacity(
-                            duration: const Duration(milliseconds: 220),
-                            opacity: item.isChecked ? 0.54 : 1.0,
+                            duration: const Duration(milliseconds: 200),
+                            opacity: item.isChecked ? 0.52 : 1.0,
                             child: Container(
-                              decoration: AppTheme.bentoDecoration(
+                              decoration: AppTheme.editorialCard(
                                 context,
-                                radius: 22,
-                                bottomDepth: 3,
+                                radius: 14,
+                                elevated: false,
                               ),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 14,
@@ -245,26 +231,26 @@ class GroceryListScreen extends StatelessWidget {
                               child: Row(
                                 children: [
                                   AnimatedContainer(
-                                    duration: const Duration(milliseconds: 220),
-                                    curve: Curves.easeOutBack,
-                                    width: 26,
-                                    height: 26,
+                                    duration: const Duration(milliseconds: 180),
+                                    curve: Curves.easeOutCubic,
+                                    width: 22,
+                                    height: 22,
                                     decoration: BoxDecoration(
                                       color: item.isChecked
-                                          ? AppTheme.matcha
+                                          ? theme.colorScheme.secondary
                                           : Colors.transparent,
-                                      borderRadius: BorderRadius.circular(9),
+                                      borderRadius: BorderRadius.circular(6),
                                       border: Border.all(
                                         color: item.isChecked
-                                            ? AppTheme.matchaDeep
+                                            ? theme.colorScheme.secondary
                                             : theme.colorScheme.outlineVariant,
-                                        width: 1.8,
+                                        width: 1.4,
                                       ),
                                     ),
                                     child: item.isChecked
                                         ? const Icon(
                                             Icons.check_rounded,
-                                            size: 16,
+                                            size: 15,
                                             color: Colors.white,
                                           )
                                         : null,
@@ -279,7 +265,7 @@ class GroceryListScreen extends StatelessWidget {
                                           item.name,
                                           style: theme.textTheme.bodyMedium
                                               ?.copyWith(
-                                            fontWeight: FontWeight.w700,
+                                            fontWeight: FontWeight.w500,
                                             decoration: item.isChecked
                                                 ? TextDecoration.lineThrough
                                                 : TextDecoration.none,
@@ -296,21 +282,12 @@ class GroceryListScreen extends StatelessWidget {
                                     ),
                                   ),
                                   const SizedBox(width: 10),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 9,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: theme.colorScheme.primary
-                                          .withValues(alpha: 0.12),
-                                      borderRadius: BorderRadius.circular(99),
-                                    ),
-                                    child: Text(
-                                      item.amountDisplay,
-                                      style: theme.textTheme.labelMedium?.copyWith(
+                                  Text(
+                                    item.amountDisplay,
+                                    style: AppTheme.tabular(
+                                      theme.textTheme.labelMedium?.copyWith(
                                         color: theme.colorScheme.primary,
-                                        fontWeight: FontWeight.w800,
+                                        fontWeight: FontWeight.w600,
                                       ),
                                     ),
                                   ),

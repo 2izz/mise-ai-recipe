@@ -3,8 +3,8 @@ import 'package:flutter/services.dart';
 
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
-import '../widgets/bouncy_tap.dart';
 import '../widgets/floating_timer_bar.dart';
+import '../widgets/tactile_press.dart';
 import 'grocery_list_screen.dart';
 import 'home_screen.dart';
 import 'import_modal.dart';
@@ -23,7 +23,7 @@ class _MainShellState extends State<MainShell> {
   int _tabIndex = 0;
 
   void _openImportModal({String? sharedPayload}) {
-    HapticFeedback.mediumImpact();
+    HapticFeedback.lightImpact();
     showRecipeImportModal(context, initialSharedPayload: sharedPayload);
   }
 
@@ -31,7 +31,7 @@ class _MainShellState extends State<MainShell> {
   Widget build(BuildContext context) {
     final app = AppStateScope.of(context);
 
-    // If a video link/text arrived from the phone's Share menu, launch the importer!
+    // If a video link/text arrived from the phone's Share menu, launch the importer.
     if (app.pendingSharePayload != null) {
       final payload = app.consumePendingSharePayload();
       if (payload != null) {
@@ -58,26 +58,25 @@ class _MainShellState extends State<MainShell> {
           children: [
             IndexedStack(index: _tabIndex, children: screens),
 
-            // Persistent Floating Timer Pill Bar right above the capsule navbar
+            // Persistent Floating Timer Pill Bar right above the bottom bar
             Positioned(
               left: 0,
               right: 0,
-              bottom: 94,
+              bottom: 84,
               child: FloatingTimerBar(timerManager: app.timerManager),
             ),
 
-            // Cozy Floating Rounded Capsule Navbar with Glowing Center + Import Button
+            // Refined Editorial iOS Bottom Navigation Bar
             Positioned(
               left: 16,
               right: 16,
-              bottom: 14,
+              bottom: 12,
               child: SafeArea(
                 top: false,
-                child: _FloatingCapsuleNavbar(
+                child: _EditorialBottomBar(
                   selectedIndex: _tabIndex,
                   groceryBadgeCount: app.uncheckedGroceryCount,
                   onSelectTab: (idx) {
-                    HapticFeedback.selectionClick();
                     setState(() => _tabIndex = idx);
                   },
                   onImportTap: () => _openImportModal(),
@@ -91,13 +90,13 @@ class _MainShellState extends State<MainShell> {
   }
 }
 
-class _FloatingCapsuleNavbar extends StatelessWidget {
+class _EditorialBottomBar extends StatelessWidget {
   final int selectedIndex;
   final int groceryBadgeCount;
   final ValueChanged<int> onSelectTab;
   final VoidCallback onImportTap;
 
-  const _FloatingCapsuleNavbar({
+  const _EditorialBottomBar({
     required this.selectedIndex,
     required this.groceryBadgeCount,
     required this.onSelectTab,
@@ -107,148 +106,90 @@ class _FloatingCapsuleNavbar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
 
-    return Stack(
-      clipBehavior: Clip.none,
-      alignment: Alignment.center,
-      children: [
-        // Capsule bar body
-        Container(
-          height: 68,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            color: theme.colorScheme.surface,
-            borderRadius: BorderRadius.circular(34),
-            border: Border.all(
-              color: isDark ? AppTheme.mochaBorder : AppTheme.toastedBorder,
-              width: 1.6,
+    return Container(
+      height: 64,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: AppTheme.editorialCard(context, radius: 22),
+      child: Row(
+        children: [
+          Expanded(
+            child: _NavItem(
+              icon: Icons.menu_book_outlined,
+              activeIcon: Icons.menu_book_rounded,
+              label: 'Recipes',
+              selected: selectedIndex == 0,
+              onTap: () => onSelectTab(0),
             ),
-            boxShadow: [
-              BoxShadow(
-                color: AppTheme.cardBottomLip(context),
-                offset: const Offset(0, 4),
-                blurRadius: 0,
-              ),
-              BoxShadow(
-                color: (isDark ? Colors.black : const Color(0xFF7B5B43))
-                    .withValues(alpha: isDark ? 0.42 : 0.14),
-                blurRadius: 24,
-                offset: const Offset(0, 10),
-              ),
-            ],
           ),
-          child: Row(
-            children: [
-              Expanded(
-                child: _NavPillItem(
-                  icon: Icons.menu_book_rounded,
-                  label: 'Library',
-                  selected: selectedIndex == 0,
-                  onTap: () => onSelectTab(0),
-                ),
-              ),
-              Expanded(
-                child: _NavPillItem(
-                  icon: Icons.favorite_rounded,
-                  label: 'Faves',
-                  selected: selectedIndex == 1,
-                  onTap: () => onSelectTab(1),
-                ),
-              ),
-              // Center spacer for glowing + Import button
-              const SizedBox(width: 72),
-              Expanded(
-                child: _NavPillItem(
-                  icon: Icons.shopping_basket_rounded,
-                  label: 'List',
-                  selected: selectedIndex == 2,
-                  badgeCount: groceryBadgeCount,
-                  onTap: () => onSelectTab(2),
-                ),
-              ),
-              Expanded(
-                child: _NavPillItem(
-                  icon: Icons.tune_rounded,
-                  label: 'Settings',
-                  selected: selectedIndex == 3,
-                  onTap: () => onSelectTab(3),
-                ),
-              ),
-            ],
+          Expanded(
+            child: _NavItem(
+              icon: Icons.favorite_border_rounded,
+              activeIcon: Icons.favorite_rounded,
+              label: 'Favorites',
+              selected: selectedIndex == 1,
+              onTap: () => onSelectTab(1),
+            ),
           ),
-        ),
-
-        // Glowing Center + Import Button
-        Positioned(
-          top: -16,
-          child: BouncyTap(
-            pressedScale: 0.9,
-            onTap: onImportTap,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 58,
-                  height: 58,
+          // Center Terracotta + Import Action
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: TactilePress(
+              onTap: onImportTap,
+              child: Tooltip(
+                message: 'Import Recipe',
+                child: Container(
+                  width: 46,
+                  height: 46,
                   decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: const LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [Color(0xFFFF8282), AppTheme.coral],
-                    ),
-                    border: Border.all(
-                      color: theme.colorScheme.surface,
-                      width: 3,
-                    ),
-                    boxShadow: [
-                      const BoxShadow(
-                        color: AppTheme.coralDeep,
-                        offset: Offset(0, 4),
-                        blurRadius: 0,
-                      ),
-                      BoxShadow(
-                        color: AppTheme.coral.withValues(alpha: 0.48),
-                        blurRadius: 18,
-                        spreadRadius: 1,
-                        offset: const Offset(0, 6),
-                      ),
-                    ],
+                    color: theme.colorScheme.primary,
+                    borderRadius: BorderRadius.circular(14),
                   ),
                   child: const Icon(
                     Icons.add_rounded,
                     color: Colors.white,
-                    size: 32,
+                    size: 24,
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  'Import',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w800,
-                    color: theme.colorScheme.primary,
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
-        ),
-      ],
+          Expanded(
+            child: _NavItem(
+              icon: Icons.shopping_bag_outlined,
+              activeIcon: Icons.shopping_bag_rounded,
+              label: 'Groceries',
+              selected: selectedIndex == 2,
+              badgeCount: groceryBadgeCount,
+              onTap: () => onSelectTab(2),
+            ),
+          ),
+          Expanded(
+            child: _NavItem(
+              icon: Icons.tune_outlined,
+              activeIcon: Icons.tune_rounded,
+              label: 'Settings',
+              selected: selectedIndex == 3,
+              onTap: () => onSelectTab(3),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
 
-class _NavPillItem extends StatelessWidget {
+class _NavItem extends StatelessWidget {
   final IconData icon;
+  final IconData activeIcon;
   final String label;
   final bool selected;
   final int badgeCount;
   final VoidCallback onTap;
 
-  const _NavPillItem({
+  const _NavItem({
     required this.icon,
+    required this.activeIcon,
     required this.label,
     required this.selected,
     required this.onTap,
@@ -259,43 +200,34 @@ class _NavPillItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final activeColor = theme.colorScheme.primary;
-    final inactiveColor = theme.colorScheme.onSurface.withValues(alpha: 0.46);
+    final inactiveColor = theme.colorScheme.onSurface.withValues(alpha: 0.48);
 
-    return BouncyTap(
-      pressedScale: 0.92,
+    return TactilePress(
       onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutBack,
-        padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
-        decoration: BoxDecoration(
-          color: selected
-              ? activeColor.withValues(alpha: 0.13)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(22),
-        ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Badge(
               isLabelVisible: badgeCount > 0,
-              backgroundColor: AppTheme.coral,
+              backgroundColor: theme.colorScheme.primary,
               textColor: Colors.white,
               label: Text('$badgeCount'),
               child: Icon(
-                icon,
-                size: 22,
+                selected ? activeIcon : icon,
+                size: 21,
                 color: selected ? activeColor : inactiveColor,
               ),
             ),
-            const SizedBox(height: 2),
+            const SizedBox(height: 3),
             Text(
               label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 10.5,
-                fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                 color: selected ? activeColor : inactiveColor,
               ),
             ),

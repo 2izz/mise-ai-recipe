@@ -624,7 +624,7 @@ class _PresetChip extends StatelessWidget {
           ),
         ),
         child: Text(
-          highlighted ? '✨ $label' : label,
+          label,
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w800,

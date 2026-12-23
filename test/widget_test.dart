@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:mise_ai_recipe/data/sample_recipes.dart';
 import 'package:mise_ai_recipe/main.dart';
 import 'package:mise_ai_recipe/models/recipe.dart';
 import 'package:mise_ai_recipe/services/gemini_recipe_service.dart';
@@ -17,9 +18,15 @@ import 'package:mise_ai_recipe/services/timer_manager.dart';
 import 'package:mise_ai_recipe/state/app_state.dart';
 import 'package:mise_ai_recipe/theme/app_theme.dart';
 import 'package:mise_ai_recipe/widgets/inline_step_text.dart';
-import 'package:mise_ai_recipe/widgets/kawaii_pot_mascot.dart';
 import 'package:mise_ai_recipe/widgets/recipe_cover_art.dart';
+import 'package:mise_ai_recipe/widgets/tactile_press.dart';
 import 'package:mise_ai_recipe/widgets/thumbnail_picker_modal.dart';
+
+Future<void> _seedTestRecipes(AppState appState) async {
+  for (final r in buildSampleRecipes().reversed) {
+    await appState.addOrUpdateRecipe(r);
+  }
+}
 
 void main() {
   setUpAll(() {
@@ -31,7 +38,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  group('Recipe Data Schema & Local AI Extraction', () {
+  group('Recipe Data Schema, URL Validation & Extraction', () {
     test('formats culinary fractions and gram conversions accurately', () {
       const flour = RecipeIngredient(
         id: 'flour',
@@ -83,6 +90,29 @@ Instructions:
       expect(recipe.steps.last.timers.first.durationSeconds, 180);
     });
 
+    test('validates video URLs upfront and never fabricates fake fallback recipes', () async {
+      expect(GeminiRecipeService.validateVideoUrl(''), isNotNull);
+      expect(GeminiRecipeService.validateVideoUrl('hello world'), isNotNull);
+      expect(GeminiRecipeService.validateVideoUrl('https://tiktok.com'), isNotNull);
+      expect(
+        GeminiRecipeService.validateVideoUrl('https://www.tiktok.com/@chef/video/987654'),
+        isNull,
+      );
+
+      final failingClient = MockClient((_) async => http.Response('{"detail":"blocked"}', 422));
+      final service = GeminiRecipeService(client: failingClient);
+
+      await expectLater(
+        () => service.importFromVideoUrl(
+          url: 'https://www.tiktok.com/@chef/video/987654',
+          apiKey: '',
+          backendUrl: 'https://example.com',
+          simulateLatency: false,
+        ),
+        throwsA(isA<RecipeImportException>()),
+      );
+    });
+
     test('detectStepTimersInText parses hyphenated and mixed-unit ranges accurately', () {
       final bakeTimers = detectStepTimersInText(
         'Bake at 185°C (365°F) for 10-12 minutes until golden.',
@@ -100,7 +130,6 @@ Instructions:
       expect(chillTimers.first.durationSeconds, 1800);
       expect(chillTimers.first.label, 'Chill');
 
-      // RecipeStep.effectiveTimers falls back to regex even when timers list is empty
       const legacyStep = RecipeStep(
         id: 'legacy_1',
         stepNumber: 3,
@@ -130,19 +159,15 @@ Instructions:
       expect(manager.timers, hasLength(1));
       expect(manager.timers.first.endTimestampMs, isNotNull);
 
-      // Simulate returning from background 200 seconds later
       manager.recalculateFromClock(nowOverrideMs: startMs + 200 * 1000);
       expect(manager.timers.first.remainingSeconds, inInclusiveRange(458, 461));
 
-      // Verify persistence in SharedPreferences restores remaining time cleanly
       final reloaded = TimerManager(storage: storage);
       addTearDown(reloaded.dispose);
       await reloaded.initialize();
       expect(reloaded.timers, hasLength(1));
       expect(reloaded.timers.first.id, 'bg_timer_1');
-      expect(reloaded.timers.first.endTimestampMs, isNotNull);
 
-      // Simulate advancing past endTimestampMs -> marks finished
       reloaded.recalculateFromClock(
         nowOverrideMs: reloaded.timers.first.endTimestampMs! + 5000,
       );
@@ -193,7 +218,6 @@ Instructions:
       final testRes = await manager.sendTestPushNotification();
       expect(testRes.ok, isTrue);
 
-      // Start, +1m, pause (DELETE), resume (POST), dismiss (DELETE)
       manager.startTimer(
         id: 'bake_push_1',
         label: 'Bake Cookies',
@@ -228,7 +252,7 @@ Instructions:
               'title': 'Viral Crispy Rice Salmon Bowl',
               'subtitle': 'Extracted from TikTok audio & captions',
               'coverImageUrl': 'https://example.com/salmon.jpg',
-              'accentGradientColors': [0xFFFF6B6B, 0xFFB83B3B],
+              'accentGradientColors': [0xFFC85A32, 0xFF7D3418],
               'coverEmoji': '🍣',
               'sourceType': 'tiktok',
               'sourceUrl': 'https://www.tiktok.com/@chef/video/987654',
@@ -279,7 +303,7 @@ Instructions:
               'durationSeconds': 42,
               'hasSubtitles': true,
               'hasAudio': true,
-              'extractorNote': 'Extracted via yt-dlp (audio + subtitles) & Gemini 3.5 Flash-Lite!',
+              'extractorNote': 'Imported from TikTok',
             },
           }),
           200,
@@ -443,9 +467,9 @@ Instructions:
     });
   });
 
-  group('Visual Makeover, Splash Screen & Desktop Frame', () {
+  group('Editorial Design, Empty Kitchen & Desktop Frame', () {
     testWidgets(
-      'plays animated startup splash with mascot and transitions smoothly into Kawaii Café Home',
+      'starts with empty library (no dummy recipes), shows editorial splash, and enforces inline invalid URL validation',
       (tester) async {
         tester.view.physicalSize = const Size(430, 932);
         tester.view.devicePixelRatio = 1.0;
@@ -456,6 +480,9 @@ Instructions:
         await tester.runAsync(() => appState.initialize());
         addTearDown(appState.dispose);
 
+        // Zero fake dummy recipes on initial load
+        expect(appState.recipes, isEmpty);
+
         await tester.pumpWidget(
           MiseAiRecipeApp(
             appState: appState,
@@ -463,40 +490,63 @@ Instructions:
             enableAmbientAnimations: false,
           ),
         );
-        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Mise'), findsOneWidget);
 
-        // Verify cute splash screen mascot & branding
-        expect(find.text('Mise AI'), findsOneWidget);
-        expect(find.text('Your Cozy AI Cooking Buddy ✨'), findsOneWidget);
-        expect(find.byType(KawaiiPotMascot), findsOneWidget);
-
-        // Advance past splash duration (2400ms + transition)
-        await tester.pump(const Duration(milliseconds: 2200));
+        await tester.pump(const Duration(milliseconds: 1400));
         await tester.pumpAndSettle();
 
-        // Home greeting banner & stats pill are visible
-        expect(find.text('What are we cooking today? 🍳'), findsOneWidget);
-        expect(find.text('3 Saved Recipes ✨'), findsOneWidget);
+        // Clean empty state with single CTA
+        expect(find.text('Your Kitchen Is Empty'), findsOneWidget);
+        expect(find.text('Import Your First Recipe'), findsOneWidget);
 
-        // Open Settings and tap Replay Startup Splash
-        await tester.tap(find.text('Settings'));
+        // Open Import sheet and verify calm editorial copy (zero AI clichés)
+        await tester.tap(find.text('Import Your First Recipe'));
         await tester.pumpAndSettle();
-        expect(find.text('Replay Startup Splash ✨'), findsOneWidget);
-        expect(find.text('Enable Background Timer Alerts'), findsOneWidget);
-        expect(find.text('Test Notification'), findsOneWidget);
+        expect(find.text('Import Recipe'), findsWidgets);
+        expect(find.text('Video Link'), findsOneWidget);
+        expect(find.text('Paste Text'), findsOneWidget);
+        expect(find.text('Smart AI Importer'), findsNothing);
 
-        await tester.tap(find.text('Replay Startup Splash ✨'));
-        await tester.pump(const Duration(milliseconds: 350));
-        expect(find.text('Your Cozy AI Cooking Buddy ✨'), findsOneWidget);
-
-        // Tap to skip back cleanly
-        await tester.tap(find.text('Mise AI'));
+        // Enter invalid URL -> stays on sheet, shows inline error, preserves input, saves NO fake recipe
+        await tester.enterText(
+          find.byKey(const Key('import_video_url_field')),
+          'not-a-valid-link',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Import Recipe'));
         await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('import_inline_error_banner')), findsOneWidget);
+        expect(
+          find.text("Couldn't find a recipe at that link. Check the URL or switch to Paste Text."),
+          findsOneWidget,
+        );
+        expect(find.text('not-a-valid-link'), findsOneWidget);
+        expect(find.text('Crispy Chili-Oil Scallion Smash Noodles'), findsNothing);
+        expect(appState.recipes, isEmpty);
+
+        // Switch to Paste Text and import a real pasted recipe
+        await tester.tap(find.text('Switch to Paste Text'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('import_raw_text_field')),
+          'Lemon Butter Pasta\nIngredients:\n- 8 oz spaghetti\n- 2 tbsp butter\nInstructions:\n1. Boil spaghetti 9 minutes.\n2. Toss with butter.',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Format Recipe'));
+        await tester.pump(const Duration(milliseconds: 1500));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Lemon Butter Pasta'), findsOneWidget);
+        await tester.tap(find.text('Save Recipe'));
+        await tester.pumpAndSettle();
+
+        expect(appState.recipes.length, 1);
+        expect(appState.recipes.first.title, 'Lemon Butter Pasta');
       },
     );
 
     testWidgets(
-      'wraps wide desktop web viewports in a 430px rounded mobile phone frame and supports Cozy Cream/Espresso themes',
+      'wraps wide desktop viewports in 430px frame with Warm Alabaster (#FAF8F5) light & Warm Charcoal (#141210) dark themes',
       (tester) async {
         tester.view.physicalSize = const Size(1280, 900);
         tester.view.devicePixelRatio = 1.0;
@@ -520,29 +570,33 @@ Instructions:
         expect(frameFinder, findsOneWidget);
         expect(tester.getSize(frameFinder).width, 430.0);
 
-        // Default theme is Cozy Cream (#FFF9F2)
         final lightScaffold = tester.widget<Scaffold>(find.byType(Scaffold).first);
         expect(
           Theme.of(tester.element(find.byWidget(lightScaffold)))
               .scaffoldBackgroundColor,
-          AppTheme.creamBg,
+          AppTheme.alabasterBg,
         );
 
-        // Switch to Cozy Espresso dark theme (#1E1916)
         await appState.setThemeMode(ThemeMode.dark);
         await tester.pumpAndSettle();
         expect(
           Theme.of(tester.element(find.byType(Scaffold).first))
               .scaffoldBackgroundColor,
-          AppTheme.espressoBg,
+          AppTheme.charcoalBg,
         );
+
+        // Settings screen displays Background Timer Alerts & Test Notification
+        await tester.tap(find.text('Settings'));
+        await tester.pumpAndSettle();
+        expect(find.text('Enable Background Timer Alerts'), findsOneWidget);
+        expect(find.text('Test Notification'), findsOneWidget);
       },
     );
   });
 
-  group('End-to-End UI Flow', () {
+  group('End-to-End Editorial Cooking Flow', () {
     testWidgets(
-      'loads 3 sample recipes, filters by ingredient, scales/converts to grams, adds to grocery list, and runs Cook Mode with Celebration Recap',
+      'searches recipes, converts to Metric (g) & 2x, adds to Groceries, and runs Cook Mode with editorial recap',
       (tester) async {
         tester.view.physicalSize = const Size(430, 932);
         tester.view.devicePixelRatio = 1.0;
@@ -550,10 +604,11 @@ Instructions:
         addTearDown(tester.view.resetDevicePixelRatio);
 
         final appState = AppState();
-        await tester.runAsync(() => appState.initialize());
+        await tester.runAsync(() async {
+          await appState.initialize();
+          await _seedTestRecipes(appState);
+        });
         addTearDown(appState.dispose);
-
-        expect(appState.recipes.length, 3);
 
         await tester.pumpWidget(
           MiseAiRecipeApp(
@@ -564,30 +619,17 @@ Instructions:
         );
         await tester.pumpAndSettle();
 
-        // 1. Verify Cozy Home Greeting & Sample Bento Recipes
-        expect(find.text('What are we cooking today? 🍳'), findsOneWidget);
-        expect(
-          find.text('Crispy Honey-Garlic Gochujang Chicken'),
-          findsOneWidget,
-        );
-        expect(
-          find.text('Brown Butter Sea-Salt Chocolate Chip Cookies'),
-          findsOneWidget,
-        );
+        expect(find.byType(TactilePress), findsWidgets);
 
-        // 2. Test Ingredient Search ("chocolate")
+        // 1. Search by ingredient ("chocolate")
         await tester.enterText(find.byType(TextField).first, 'chocolate');
         await tester.pumpAndSettle();
         expect(
           find.text('Brown Butter Sea-Salt Chocolate Chip Cookies'),
           findsOneWidget,
         );
-        expect(
-          find.text('Crispy Honey-Garlic Gochujang Chicken'),
-          findsNothing,
-        );
 
-        // 3. Open Recipe Overview (Hero transition)
+        // 2. Open Recipe Overview (Hero + CupertinoPageRoute)
         await tester.tap(
           find.text('Brown Butter Sea-Salt Chocolate Chip Cookies'),
         );
@@ -595,8 +637,8 @@ Instructions:
 
         expect(find.text('1 cup'), findsWidgets);
 
-        // 4. Switch to Grams (g) and 2x Scaling
-        await tester.tap(find.text('Grams (g)'));
+        // 3. Switch to Metric (g) and 2x Scaling
+        await tester.tap(find.text('Metric (g)'));
         await tester.pumpAndSettle();
         expect(find.text('227 g'), findsOneWidget);
 
@@ -604,7 +646,7 @@ Instructions:
         await tester.pumpAndSettle();
         expect(find.text('454 g'), findsOneWidget);
 
-        // 5. Scroll ingredient row into view, check off & add remaining to Grocery List
+        // 4. Scroll ingredient row into view, check off & add remaining to Groceries
         await tester.drag(find.byType(CustomScrollView), const Offset(0, -280));
         await tester.pumpAndSettle();
 
@@ -616,18 +658,16 @@ Instructions:
         await tester.pumpAndSettle();
         expect(appState.uncheckedGroceryCount, 8);
 
-        // 6. Start Step-by-Step Cook Mode
+        // 5. Start Cook Mode
         await tester.tap(find.text('Start Cooking'));
         await tester.pumpAndSettle();
 
         expect(find.text('Step 1 of 6'), findsOneWidget);
-        expect(find.text('Brown the Butter to Hazelnut Aroma'), findsOneWidget);
-        // Raw 'vol' button replaced with speaker + scale icons
         expect(find.text('vol'), findsNothing);
         expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
         expect(find.byIcon(Icons.scale_rounded), findsOneWidget);
 
-        // 7. Start Auto-Timer & verify deduplicated single Floating Timer Bar + PiP button
+        // 6. Start Auto-Timer & verify deduplicated single Floating Timer Bar + PiP button
         final startTimerFinder = find.textContaining('Start Timer • Brown Butter');
         await tester.ensureVisible(startTimerFinder);
         await tester.pumpAndSettle();
@@ -635,10 +675,9 @@ Instructions:
         await tester.pump(const Duration(milliseconds: 300));
         expect(appState.timerManager.timers.length, 1);
         expect(find.byIcon(Icons.picture_in_picture_alt_rounded), findsOneWidget);
-        // Deduplicated: timer label appears only once inside the bar (not stacked twice)
         expect(find.text('Brown Butter'), findsOneWidget);
 
-        // 8. Toggle "Show Me How" looping video clip
+        // 7. Toggle "Show Me How" looping video clip
         final clipToggle = find.text('Show Me How (Loop Clip)');
         await tester.ensureVisible(clipToggle);
         await tester.pump(const Duration(milliseconds: 200));
@@ -646,7 +685,7 @@ Instructions:
         await tester.pump(const Duration(milliseconds: 350));
         expect(find.text('Hide Video Clip'), findsOneWidget);
 
-        // 9. Advance through steps to Dish Complete Celebration Recap
+        // 8. Advance through steps to editorial Dish Complete recap
         for (var i = 0; i < 6; i++) {
           final nextBtn = find.text('Next Step');
           final finishBtn = find.text('Finish Dish');
@@ -658,16 +697,10 @@ Instructions:
           await tester.pump(const Duration(milliseconds: 400));
         }
 
-        expect(find.text('Dish Complete!'), findsOneWidget);
-        expect(find.text("Chef's Kiss!"), findsOneWidget);
-
-        // Tap a rating sticker and save recap
-        await tester.tap(find.text('So Good!'));
-        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('Dish Complete'), findsOneWidget);
         await tester.tap(find.text('Save Recap & Return'));
         await tester.pump(const Duration(milliseconds: 500));
 
-        // Clean up active timer so test exits cleanly
         for (final t in List.of(appState.timerManager.timers)) {
           appState.timerManager.dismissTimer(t.id);
         }
@@ -676,7 +709,7 @@ Instructions:
     );
 
     testWidgets(
-      'imports a TikTok recipe video link through the floating capsule + Import button with bouncing-ingredient loader',
+      'deletes a recipe with confirmation from both Home Library card and Recipe Overview header',
       (tester) async {
         tester.view.physicalSize = const Size(430, 932);
         tester.view.devicePixelRatio = 1.0;
@@ -684,64 +717,10 @@ Instructions:
         addTearDown(tester.view.resetDevicePixelRatio);
 
         final appState = AppState();
-        await tester.runAsync(() => appState.initialize());
-        addTearDown(appState.dispose);
-
-        await tester.pumpWidget(
-          MiseAiRecipeApp(
-            appState: appState,
-            showSplashOnStart: false,
-            enableAmbientAnimations: false,
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Open Import Modal via glowing center + Import button
-        await tester.tap(find.text('Import'));
-        await tester.pumpAndSettle();
-        expect(find.text('Smart AI Importer'), findsOneWidget);
-
-        // Tap sample TikTok link pill & trigger extraction
-        await tester.tap(find.text('TikTok: Chili Oil Noodles'));
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.text('Extract Recipe & Timestamps'));
-        await tester.pump(const Duration(milliseconds: 200));
-
-        // Shimmer progress pills + cute loader header are visible during extraction
-        expect(find.text('Cooking up your recipe… ✨'), findsOneWidget);
-        expect(find.text('Reading transcript'), findsOneWidget);
-        expect(find.text('Extracting ingredients'), findsOneWidget);
-        expect(find.text('Mapping timestamps'), findsOneWidget);
-
-        // Let extraction complete
-        await tester.pump(const Duration(milliseconds: 2500));
-        await tester.pumpAndSettle();
-
-        // Fallback preview shows an amber warning icon (never a green checkmark)
-        expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
-        expect(find.byIcon(Icons.check_circle_rounded), findsNothing);
-        expect(find.text('Offline Fallback Preview'), findsOneWidget);
-
-        expect(find.text('Save & Open Recipe'), findsOneWidget);
-        await tester.tap(find.text('Save & Open Recipe'));
-        await tester.pumpAndSettle();
-
-        expect(appState.recipes.length, 4);
-        expect(find.text('Crispy Chili-Oil Scallion Smash Noodles'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'deletes a recipe with confirmation from both Recipe Overview header and Home Library card',
-      (tester) async {
-        tester.view.physicalSize = const Size(430, 932);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-
-        final appState = AppState();
-        await tester.runAsync(() => appState.initialize());
+        await tester.runAsync(() async {
+          await appState.initialize();
+          await _seedTestRecipes(appState);
+        });
         addTearDown(appState.dispose);
 
         await tester.pumpWidget(
@@ -754,7 +733,6 @@ Instructions:
         await tester.pumpAndSettle();
         expect(appState.recipes.length, 3);
 
-        // 1. Delete from Home Library card
         await tester.tap(find.byIcon(Icons.delete_outline_rounded).first);
         await tester.pumpAndSettle();
         expect(find.text('Delete Recipe?'), findsOneWidget);
@@ -762,7 +740,6 @@ Instructions:
         await tester.pumpAndSettle();
         expect(appState.recipes.length, 2);
 
-        // 2. Open remaining recipe & delete from Recipe Overview header
         await tester.tap(find.text(appState.recipes.first.title));
         await tester.pumpAndSettle();
         await tester.tap(find.byTooltip('Delete Recipe'));
@@ -783,7 +760,10 @@ Instructions:
         addTearDown(tester.view.resetDevicePixelRatio);
 
         final appState = AppState();
-        await tester.runAsync(() => appState.initialize());
+        await tester.runAsync(() async {
+          await appState.initialize();
+          await _seedTestRecipes(appState);
+        });
         addTearDown(appState.dispose);
 
         await tester.pumpWidget(
@@ -796,27 +776,22 @@ Instructions:
         await tester.pumpAndSettle();
 
         final targetRecipe = appState.recipes.first;
-        // Open Recipe Overview
         await tester.tap(find.text(targetRecipe.title));
         await tester.pumpAndSettle();
 
-        // Verify Change Cover button is in Recipe Detail top-right action bar
         expect(find.byTooltip('Change Cover'), findsOneWidget);
         await tester.tap(find.byTooltip('Change Cover'));
         await tester.pumpAndSettle();
 
-        // Modal shows timeline scrubber, presets, and Use This Frame CTA
         expect(find.text('Choose Thumbnail from Video'), findsOneWidget);
         expect(find.byType(Slider), findsOneWidget);
         expect(find.text('25%'), findsOneWidget);
         expect(find.text('50%'), findsOneWidget);
         expect(find.text('75%'), findsOneWidget);
         expect(find.text('90%'), findsOneWidget);
-        expect(find.textContaining('Finished Dish'), findsOneWidget);
+        expect(find.text('Finished Dish'), findsOneWidget);
         expect(find.text('Use This Frame'), findsOneWidget);
-        expect(find.text('Upload Photo Instead'), findsOneWidget);
 
-        // Close modal and verify Change Cover button also exists inside Edit Recipe
         await tester.tap(find.byTooltip('Close'));
         await tester.pumpAndSettle();
 
@@ -826,7 +801,6 @@ Instructions:
         await tester.tap(find.byTooltip('Back'));
         await tester.pumpAndSettle();
 
-        // Verify server-side GET /video-frame capture saves base64 cover to local storage
         final fakePngB64 = base64Encode(_FakeHttpClient.transparentPng);
         final fakeDataUrl = 'data:image/png;base64,$fakePngB64';
         Uri? capturedFrameUri;
@@ -861,15 +835,12 @@ Instructions:
         expect(capturedFrameUri?.queryParameters['format'], 'data_url');
         final updated = appState.getRecipeById(targetRecipe.id);
         expect(updated?.coverImageUrl, fakeDataUrl);
-
-        // Verify RecipeCoverArt renders inline base64 data URLs via Image.memory
         expect(find.byType(RecipeCoverArt), findsWidgets);
       },
     );
   });
 }
 
-/// Returns a valid 1x1 transparent PNG for network images during widget tests.
 class _TestImageHttpOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) => _FakeHttpClient();

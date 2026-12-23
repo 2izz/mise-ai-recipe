@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 
-import '../data/sample_recipes.dart';
 import '../models/grocery_item.dart';
 import '../models/recipe.dart';
 import '../services/gemini_recipe_service.dart';
@@ -111,8 +110,7 @@ class AppState extends ChangeNotifier {
   Future<void> initialize() async {
     final loadedRecipes = await storage.loadRecipes();
     if (loadedRecipes == null || loadedRecipes.isEmpty) {
-      _recipes = buildSampleRecipes();
-      await storage.saveRecipes(_recipes);
+      _recipes = [];
     } else {
       _recipes = loadedRecipes;
     }
@@ -273,16 +271,6 @@ class AppState extends ChangeNotifier {
     );
     notifyListeners();
     await storage.saveRecipes(_recipes);
-  }
-
-  Future<void> resetSampleRecipes() async {
-    _recipes = buildSampleRecipes();
-    _checkedByRecipe.clear();
-    _selectedCategory = 'All';
-    _searchQuery = '';
-    notifyListeners();
-    await storage.saveRecipes(_recipes);
-    await storage.saveCheckedIngredients(_checkedByRecipe);
   }
 
   // --- Ingredient Checklist State ---

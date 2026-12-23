@@ -3,8 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
-import '../widgets/bouncy_tap.dart';
-import '../widgets/kawaii_pot_mascot.dart';
+import '../widgets/tactile_press.dart';
 
 class SettingsScreen extends StatefulWidget {
   final void Function(String sharedUrl) onSimulateShare;
@@ -54,12 +53,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final app = AppStateScope.read(context);
     await app.setBackendUrl(_backendUrlCtrl.text);
     _backendUrlCtrl.text = app.backendUrl;
-    HapticFeedback.mediumImpact();
+    HapticFeedback.lightImpact();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
-        content: Text('Backend URL saved: ${app.backendUrl} ✨'),
+        content: Text('Server URL saved: ${app.backendUrl}'),
       ),
     );
   }
@@ -118,15 +117,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _saveApiKey() async {
     final app = AppStateScope.read(context);
     await app.setGeminiApiKey(_apiKeyCtrl.text);
-    HapticFeedback.mediumImpact();
+    HapticFeedback.lightImpact();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
         content: Text(
           _apiKeyCtrl.text.trim().isEmpty
-              ? 'Gemini API key cleared (Offline Extractor active)'
-              : 'Gemini API key saved securely on device ✨',
+              ? 'API key cleared'
+              : 'API key saved on this device',
         ),
       ),
     );
@@ -136,93 +135,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     final app = AppStateScope.of(context);
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 128),
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 128),
       children: [
-        Text(
-          'CAFÉ PREFERENCES & AI ✨',
-          style: theme.textTheme.labelMedium?.copyWith(
-            letterSpacing: 1.1,
-            fontWeight: FontWeight.w800,
-            color: theme.colorScheme.primary,
-          ),
-        ),
-        const SizedBox(height: 4),
         Text('Settings', style: theme.textTheme.displaySmall),
-        const SizedBox(height: 16),
+        const SizedBox(height: 18),
 
-        // Replay Cute Startup Splash Banner Card
-        if (widget.onReplaySplash != null) ...[
-          BouncyTap(
-            onTap: widget.onReplaySplash,
-            child: Container(
-              padding: const EdgeInsets.all(14),
-              decoration: AppTheme.bentoDecoration(
-                context,
-                color: isDark
-                    ? AppTheme.caramelSurfaceAlt
-                    : AppTheme.butter.withValues(alpha: 0.25),
-                radius: 24,
-                bottomDepth: 4,
-              ),
-              child: Row(
-                children: [
-                  const KawaiiPotMascot(size: 54, mood: MascotMood.happy),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Replay Startup Splash ✨',
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        Text(
-                          'Preview Miso the steaming pot mascot intro anytime',
-                          style: theme.textTheme.bodySmall,
-                        ),
-                      ],
-                    ),
-                  ),
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.primary,
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.play_arrow_rounded,
-                      color: Colors.white,
-                      size: 20,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-        ],
-
-        // Cozy Café Appearance Selector
+        // Appearance Selector
         Container(
           padding: const EdgeInsets.all(16),
-          decoration: AppTheme.bentoDecoration(context, radius: 24),
+          decoration: AppTheme.editorialCard(context, radius: 16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'Cozy Café Theme 🎨',
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
+              Text('Appearance', style: theme.textTheme.titleLarge),
               const SizedBox(height: 4),
               Text(
-                'Choose warm oat-milk Cream or toasted Espresso dark mode',
+                'Choose warm alabaster light mode or charcoal dark mode.',
                 style: theme.textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
@@ -232,23 +162,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   segments: const [
                     ButtonSegment(
                       value: ThemeMode.light,
-                      label: Text('Cream'),
-                      icon: Icon(Icons.wb_sunny_rounded, size: 15),
+                      label: Text('Light'),
                     ),
                     ButtonSegment(
                       value: ThemeMode.dark,
-                      label: Text('Espresso'),
-                      icon: Icon(Icons.coffee_rounded, size: 15),
+                      label: Text('Dark'),
                     ),
                     ButtonSegment(
                       value: ThemeMode.system,
-                      label: Text('Auto'),
-                      icon: Icon(Icons.brightness_auto_rounded, size: 15),
+                      label: Text('System'),
                     ),
                   ],
                   selected: {app.themeMode},
                   onSelectionChanged: (set) {
-                    HapticFeedback.selectionClick();
+                    HapticFeedback.lightImpact();
                     app.setThemeMode(set.first);
                   },
                 ),
@@ -256,7 +183,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
 
         // Background Timer Push Alerts (iOS Home Screen PWA & Desktop)
         ListenableBuilder(
@@ -265,51 +192,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
             final enabled = app.timerManager.isPushEnabled;
             return Container(
               padding: const EdgeInsets.all(16),
-              decoration: AppTheme.bentoDecoration(context, radius: 24),
+              decoration: AppTheme.editorialCard(context, radius: 16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
                     children: [
-                      Icon(
-                        Icons.notifications_active_rounded,
-                        color: theme.colorScheme.primary,
-                      ),
-                      const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          'Background Timer Alerts 🔔',
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w800,
-                          ),
+                          'Background Timer Alerts',
+                          style: theme.textTheme.titleLarge,
                         ),
                       ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: (enabled ? AppTheme.matcha : AppTheme.butter)
-                              .withValues(alpha: 0.32),
-                          borderRadius: BorderRadius.circular(99),
-                        ),
-                        child: Text(
-                          enabled ? 'Enabled' : 'Off',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800,
-                            color: enabled
-                                ? AppTheme.matchaDeep
-                                : AppTheme.butterInk,
-                          ),
+                      Text(
+                        enabled ? 'Enabled' : 'Off',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: enabled
+                              ? theme.colorScheme.secondary
+                              : theme.colorScheme.onSurface
+                                  .withValues(alpha: 0.45),
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 4),
                   Text(
-                    'Get real Web Push notifications & vibration when cooking timers finish—even while browsing TikTok or with your phone locked. On iPhone, add Mise AI to your Home Screen first.',
+                    'Receive push notifications and vibration when timers finish while using other apps. On iPhone, add Mise to your Home Screen first.',
                     style: theme.textTheme.bodySmall,
                   ),
                   if (_pushStatusText != null) ...[
@@ -317,42 +225,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Text(
                       _pushStatusText!,
                       style: theme.textTheme.bodySmall?.copyWith(
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                         color: _pushStatusOk == true
-                            ? AppTheme.matchaDeep
-                            : theme.colorScheme.primary,
+                            ? theme.colorScheme.secondary
+                            : theme.colorScheme.error,
                       ),
                     ),
                   ],
                   const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: _pushBusy ? null : _enableBackgroundAlerts,
-                      icon: _pushBusy
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : const Icon(Icons.notifications_rounded, size: 18),
-                      label: Text(
-                        enabled
-                            ? 'Reconnect Background Timer Alerts'
-                            : 'Enable Background Timer Alerts',
+                  TactilePress(
+                    onTap: _pushBusy ? null : _enableBackgroundAlerts,
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        onPressed: _pushBusy ? null : _enableBackgroundAlerts,
+                        child: Text(
+                          enabled
+                              ? 'Reconnect Background Timer Alerts'
+                              : 'Enable Background Timer Alerts',
+                        ),
                       ),
                     ),
                   ),
                   const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: _pushBusy ? null : _sendTestPush,
-                      icon: const Icon(Icons.send_rounded, size: 17),
-                      label: const Text('Test Notification'),
+                  TactilePress(
+                    onTap: _pushBusy ? null : _sendTestPush,
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton(
+                        onPressed: _pushBusy ? null : _sendTestPush,
+                        child: const Text('Test Notification'),
+                      ),
                     ),
                   ),
                 ],
@@ -360,56 +263,55 @@ class _SettingsScreenState extends State<SettingsScreen> {
             );
           },
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
 
-        // Gemini API Configuration Card
+        // Units Preference
+        Container(
+          decoration: AppTheme.editorialCard(context, radius: 16),
+          clipBehavior: Clip.antiAlias,
+          child: SwitchListTile(
+            title: Text(
+              'Default to Metric (g)',
+              style: theme.textTheme.titleMedium,
+            ),
+            subtitle: const Text('Show ingredient weights in grams by default'),
+            value: app.defaultUseGrams,
+            onChanged: (val) {
+              HapticFeedback.lightImpact();
+              app.setDefaultUseGrams(val);
+            },
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // Recipe Extraction API Key
         Container(
           padding: const EdgeInsets.all(16),
-          decoration: AppTheme.bentoDecoration(context, radius: 24),
+          decoration: AppTheme.editorialCard(context, radius: 16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  Icon(Icons.auto_awesome_rounded,
-                      color: theme.colorScheme.primary),
-                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Gemini API Structured Output',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w800,
-                      ),
+                      'Recipe Extraction Key',
+                      style: theme.textTheme.titleLarge,
                     ),
                   ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: (app.hasGeminiKey
-                              ? AppTheme.matcha
-                              : AppTheme.butter)
-                          .withValues(alpha: 0.32),
-                      borderRadius: BorderRadius.circular(99),
-                    ),
-                    child: Text(
-                      app.hasGeminiKey ? 'Live AI' : 'Demo Mode',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w800,
-                        color: app.hasGeminiKey
-                            ? AppTheme.matchaDeep
-                            : AppTheme.butterInk,
-                      ),
+                  Text(
+                    app.hasGeminiKey ? 'Configured' : 'Not set',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: app.hasGeminiKey
+                          ? theme.colorScheme.secondary
+                          : theme.colorScheme.onSurface.withValues(alpha: 0.45),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 4),
               Text(
-                'Paste your Google AI Studio Gemini API key to extract recipes with gemini-3.5-flash-lite JSON schema output. Without a key, the smart local parser works offline.',
+                'Add your Google AI Studio key to parse video recipes and messy notes into structured ingredients and steps.',
                 style: theme.textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
@@ -417,14 +319,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 controller: _apiKeyCtrl,
                 obscureText: _obscureKey,
                 decoration: InputDecoration(
-                  labelText: 'Gemini API Key',
-                  hintText: 'AIzaSy…',
+                  labelText: 'API Key',
+                  hintText: 'AIzaSy...',
                   suffixIcon: IconButton(
                     onPressed: () => setState(() => _obscureKey = !_obscureKey),
                     icon: Icon(
                       _obscureKey
                           ? Icons.visibility_outlined
                           : Icons.visibility_off_outlined,
+                      size: 20,
                     ),
                   ),
                 ),
@@ -432,64 +335,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const SizedBox(height: 10),
               Align(
                 alignment: Alignment.centerRight,
-                child: FilledButton(
-                  onPressed: _saveApiKey,
-                  child: const Text('Save API Key'),
+                child: TactilePress(
+                  onTap: _saveApiKey,
+                  child: FilledButton(
+                    onPressed: _saveApiKey,
+                    child: const Text('Save Key'),
+                  ),
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
 
-        // Real Video Extractor Backend (FastAPI + yt-dlp) Configuration Card
+        // Video Extractor Server URL
         Container(
           padding: const EdgeInsets.all(16),
-          decoration: AppTheme.bentoDecoration(context, radius: 24),
+          decoration: AppTheme.editorialCard(context, radius: 16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  Icon(Icons.dns_rounded, color: theme.colorScheme.primary),
-                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Video Extractor Backend (yt-dlp)',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w800,
-                      ),
+                      'Video Extractor Server',
+                      style: theme.textTheme.titleLarge,
                     ),
                   ),
                   if (_backendOnline != null)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: (_backendOnline!
-                                ? AppTheme.matcha
-                                : AppTheme.coral)
-                            .withValues(alpha: 0.22),
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                      child: Text(
-                        _backendOnline! ? 'Online' : 'Offline',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800,
-                          color: _backendOnline!
-                              ? AppTheme.matchaDeep
-                              : AppTheme.coralDeep,
-                        ),
+                    Text(
+                      _backendOnline! ? 'Online' : 'Offline',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: _backendOnline!
+                            ? theme.colorScheme.secondary
+                            : theme.colorScheme.error,
                       ),
                     ),
                 ],
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 4),
               Text(
-                'Double-click start_backend.bat on your laptop. Use http://localhost:8000 on desktop Chrome, or your laptop Wi-Fi IP (e.g. http://192.168.1.42:8000) when testing on your phone.',
+                'Used to stream recipe videos, extract frames, and schedule background timer alerts.',
                 style: theme.textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
@@ -497,9 +384,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 controller: _backendUrlCtrl,
                 keyboardType: TextInputType.url,
                 decoration: const InputDecoration(
-                  labelText: 'Backend Server URL',
-                  hintText: 'http://localhost:8000',
-                  prefixIcon: Icon(Icons.link_rounded),
+                  labelText: 'Server URL',
+                  hintText: 'https://mise-ai-recipe-backend.onrender.com',
                 ),
               ),
               if (_backendStatusText != null) ...[
@@ -507,89 +393,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Text(
                   _backendStatusText!,
                   style: theme.textTheme.bodySmall?.copyWith(
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                     color: _backendOnline == true
-                        ? AppTheme.matchaDeep
-                        : theme.colorScheme.primary,
+                        ? theme.colorScheme.secondary
+                        : theme.colorScheme.error,
                   ),
                 ),
               ],
-              const SizedBox(height: 10),
+              const SizedBox(height: 12),
               Row(
                 children: [
                   Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed:
-                          _checkingBackend ? null : _testBackendConnection,
-                      icon: _checkingBackend
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.wifi_tethering_rounded, size: 17),
-                      label: const Text('Test Server'),
+                    child: TactilePress(
+                      onTap: _checkingBackend ? null : _testBackendConnection,
+                      child: OutlinedButton(
+                        onPressed:
+                            _checkingBackend ? null : _testBackendConnection,
+                        child: const Text('Test Server'),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: FilledButton(
-                      onPressed: _saveBackendUrl,
-                      child: const Text('Save URL'),
+                    child: TactilePress(
+                      onTap: _saveBackendUrl,
+                      child: FilledButton(
+                        onPressed: _saveBackendUrl,
+                        child: const Text('Save URL'),
+                      ),
                     ),
                   ),
                 ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 16),
-
-        // Units & Share Intent Test
-        Container(
-          decoration: AppTheme.bentoDecoration(context, radius: 24),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            children: [
-              SwitchListTile(
-                title: const Text('Default to Grams (g)'),
-                subtitle: const Text(
-                  'Open recipes in metric weight mode by default',
-                ),
-                value: app.defaultUseGrams,
-                onChanged: (val) {
-                  HapticFeedback.selectionClick();
-                  app.setDefaultUseGrams(val);
-                },
-              ),
-              const Divider(height: 1),
-              ListTile(
-                leading: Icon(Icons.ios_share_rounded,
-                    color: theme.colorScheme.primary),
-                title: const Text('Test Incoming Share Sheet Link'),
-                subtitle: const Text(
-                  'Simulate sharing a TikTok link directly into Mise AI',
-                ),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => widget.onSimulateShare(
-                  'https://www.tiktok.com/@noodle.lab/video/7402918471234',
-                ),
-              ),
-              const Divider(height: 1),
-              ListTile(
-                leading: const Icon(Icons.restore_rounded),
-                title: const Text('Restore 3 Sample Recipes'),
-                subtitle: const Text('Reload default demo recipes & reset checklists'),
-                onTap: () async {
-                  await app.resetSampleRecipes();
-                  if (!context.mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      behavior: SnackBarBehavior.floating,
-                      content: Text('Sample recipes restored 🍳'),
-                    ),
-                  );
-                },
               ),
             ],
           ),

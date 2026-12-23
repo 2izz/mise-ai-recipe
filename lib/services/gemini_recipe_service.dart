@@ -4,14 +4,34 @@ import 'package:http/http.dart' as http;
 
 import '../models/recipe.dart';
 
-/// Progress phases surfaced to the animated AI Import Loader pills.
+/// Calm progress phases surfaced during recipe import.
 enum ImportStage {
-  readingTranscript('Reading transcript'),
-  extractingIngredients('Extracting ingredients'),
-  mappingTimestamps('Mapping timestamps');
+  readingTranscript('Reading link...'),
+  extractingIngredients('Extracting ingredients...'),
+  mappingTimestamps('Structuring steps...');
 
   final String label;
   const ImportStage(this.label);
+}
+
+/// Thrown when a URL is invalid, does not contain a recipe, or extraction fails.
+/// The Import sheet catches this, highlights the input in red, preserves input,
+/// and displays a clear inline error — never generating a fake recipe.
+class RecipeImportException implements Exception {
+  final String message;
+  final String? technicalDetail;
+  final bool isInvalidUrl;
+  final bool suggestPasteText;
+
+  const RecipeImportException(
+    this.message, {
+    this.technicalDetail,
+    this.isInvalidUrl = false,
+    this.suggestPasteText = true,
+  });
+
+  @override
+  String toString() => message;
 }
 
 class ExtractedVideoContext {
@@ -215,7 +235,42 @@ class GeminiRecipeService {
     return trimmed;
   }
 
-  /// Checks whether the local Python FastAPI yt-dlp backend is reachable.
+  static const String defaultLinkErrorMessage =
+      "Couldn't find a recipe at that link. Check the URL or switch to Paste Text.";
+
+  /// Validates that [rawUrl] is a well-formed http(s) URL with a real host
+  /// before making any network requests. Returns null when valid, or an error message.
+  static String? validateVideoUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) {
+      return defaultLinkErrorMessage;
+    }
+    if (trimmed.contains(RegExp(r'\s'))) {
+      return defaultLinkErrorMessage;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty ||
+        !uri.host.contains('.')) {
+      return defaultLinkErrorMessage;
+    }
+    final hostLower = uri.host.toLowerCase();
+    // Reject bare homepages with no path or query (e.g. https://tiktok.com)
+    final hasPath = uri.pathSegments.any((s) => s.trim().isNotEmpty);
+    final hasQuery = uri.queryParameters.isNotEmpty;
+    if (!hasPath && !hasQuery) {
+      return defaultLinkErrorMessage;
+    }
+    // Reject obviously invalid hostnames like "http://a.b"
+    final tld = hostLower.split('.').last;
+    if (tld.length < 2) {
+      return defaultLinkErrorMessage;
+    }
+    return null;
+  }
+
+  /// Checks whether the Python FastAPI yt-dlp backend is reachable.
   Future<({bool ok, String message})> checkBackendHealth(String backendUrl) async {
     final base = normalizeBackendBaseUrl(backendUrl);
     try {
@@ -225,21 +280,19 @@ class GeminiRecipeService {
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final ytdlp = data['yt_dlp_version']?.toString() ?? 'ready';
-        return (ok: true, message: 'Connected! yt-dlp $ytdlp ready ✨');
+        return (ok: true, message: 'Connected (yt-dlp $ytdlp)');
       }
       return (ok: false, message: 'Server responded HTTP ${res.statusCode}');
     } catch (_) {
       return (
         ok: false,
-        message: 'Could not reach $base — double-click start_backend.bat first',
+        message: 'Could not reach $base. Check your server URL in Settings.',
       );
     }
   }
 
   /// Imports a recipe from a TikTok / YouTube / Instagram Reels / Video URL.
-  /// Calls the FastAPI `POST /extract-video` backend (yt-dlp + Gemini API) first,
-  /// falling back cleanly to direct Gemini API or offline editable preview if
-  /// the local backend isn't running.
+  /// Validates the URL upfront and never fabricates a fake fallback recipe.
   Future<RecipeImportResult> importFromVideoUrl({
     required String url,
     required String apiKey,
@@ -247,12 +300,22 @@ class GeminiRecipeService {
     void Function(ImportStage stage)? onStageChanged,
     bool simulateLatency = true,
   }) async {
+    final cleanUrl = url.trim();
+    final validationError = validateVideoUrl(cleanUrl);
+    if (validationError != null) {
+      throw RecipeImportException(
+        validationError,
+        isInvalidUrl: true,
+        suggestPasteText: true,
+      );
+    }
+
     final effectiveKey = resolveApiKey(apiKey);
     final base = normalizeBackendBaseUrl(backendUrl);
 
     onStageChanged?.call(ImportStage.readingTranscript);
 
-    // 1. Primary path: Real FastAPI yt-dlp + Gemini backend (POST /extract-video)
+    // 1. Primary path: FastAPI yt-dlp + Gemini backend (POST /extract-video)
     String? backendFailureNote;
     var platformBlocked = false;
     if (base.isNotEmpty) {
@@ -263,7 +326,7 @@ class GeminiRecipeService {
               endpoint,
               headers: {'Content-Type': 'application/json'},
               body: jsonEncode({
-                'url': url.trim(),
+                'url': cleanUrl,
                 'api_key': effectiveKey,
               }),
             )
@@ -280,15 +343,21 @@ class GeminiRecipeService {
 
           onStageChanged?.call(ImportStage.mappingTimestamps);
           final recipe = Recipe.fromJson(recipeMap);
+          if (recipe.title.trim().isEmpty ||
+              recipe.ingredients.isEmpty ||
+              recipe.steps.isEmpty) {
+            throw const RecipeImportException(
+              defaultLinkErrorMessage,
+              technicalDetail: 'The link did not contain a complete recipe.',
+            );
+          }
           final modelUsed = meta['modelUsed']?.toString();
           return RecipeImportResult(
             recipe: recipe,
             usedLiveGemini: true,
             usedBackendExtractor: true,
             modelUsed: modelUsed,
-            statusNote: (meta['extractorNote']?.toString().isNotEmpty == true)
-                ? meta['extractorNote'].toString()
-                : 'Extracted via yt-dlp backend & ${modelUsed ?? 'Gemini Flash'} ✨',
+            statusNote: 'Imported from ${recipe.sourceType.label}',
           );
         } else {
           String detail = 'HTTP ${res.statusCode}';
@@ -301,33 +370,30 @@ class GeminiRecipeService {
             platformBlocked = true;
           }
         }
+      } on RecipeImportException {
+        rethrow;
       } catch (_) {
-        backendFailureNote =
-            'Backend at $base unreachable (start backend or check Backend Server URL in Settings)';
+        backendFailureNote = 'Server at $base is unreachable.';
       }
     }
 
-    // If the backend explicitly reported a 422 platform block / zero text,
-    // do NOT send blank text to Gemini — surface the clear guidance immediately.
-    if (platformBlocked && backendFailureNote != null) {
-      onStageChanged?.call(ImportStage.mappingTimestamps);
-      final videoCtx = await _transcriptExtractor.extractFromUrl(url);
-      return RecipeImportResult(
-        recipe: _buildOfflineVideoRecipe(videoCtx),
-        usedLiveGemini: false,
-        wasPlatformBlocked: true,
-        statusNote: backendFailureNote,
+    if (platformBlocked) {
+      throw RecipeImportException(
+        defaultLinkErrorMessage,
+        technicalDetail: backendFailureNote,
+        suggestPasteText: true,
       );
     }
 
-    // 2. Fallback path: Lightweight oEmbed + direct Gemini API (or offline preview)
-    final videoCtx = await _transcriptExtractor.extractFromUrl(url);
-    if (simulateLatency) {
-      await Future<void>.delayed(const Duration(milliseconds: 550));
-    }
+    // 2. Direct oEmbed + Gemini fallback ONLY if real metadata/transcript text exists
+    final videoCtx = await _transcriptExtractor.extractFromUrl(cleanUrl);
+    final hasRealVideoContent = videoCtx.titleHint.trim().isNotEmpty ||
+        videoCtx.transcriptText.trim().isNotEmpty ||
+        (videoCtx.captionText.trim().isNotEmpty &&
+            !videoCtx.captionText.startsWith('Shared video link:'));
 
-    onStageChanged?.call(ImportStage.extractingIngredients);
-    if (effectiveKey.isNotEmpty) {
+    if (effectiveKey.isNotEmpty && hasRealVideoContent) {
+      onStageChanged?.call(ImportStage.extractingIngredients);
       try {
         final (recipe, modelUsed) = await _callGeminiStructuredOutput(
           apiKey: effectiveKey,
@@ -342,40 +408,22 @@ class GeminiRecipeService {
           recipe: recipe,
           usedLiveGemini: true,
           modelUsed: modelUsed,
-          statusNote: backendFailureNote != null
-              ? 'Extracted directly with $modelUsed ($backendFailureNote).'
-              : 'Extracted with $modelUsed.',
+          statusNote: 'Imported from ${videoCtx.sourceType.label}',
         );
       } catch (e) {
-        onStageChanged?.call(ImportStage.mappingTimestamps);
-        if (simulateLatency) {
-          await Future<void>.delayed(const Duration(milliseconds: 500));
-        }
-        final fallback = _buildOfflineVideoRecipe(videoCtx);
-        return RecipeImportResult(
-          recipe: fallback,
-          usedLiveGemini: false,
-          statusNote:
-              '${backendFailureNote != null ? '$backendFailureNote • ' : ''}Gemini error: $e — showing editable offline preview.',
+        throw RecipeImportException(
+          defaultLinkErrorMessage,
+          technicalDetail: '$e',
+          suggestPasteText: true,
         );
       }
     }
 
-    if (simulateLatency) {
-      await Future<void>.delayed(const Duration(milliseconds: 650));
-    }
-    onStageChanged?.call(ImportStage.mappingTimestamps);
-    if (simulateLatency) {
-      await Future<void>.delayed(const Duration(milliseconds: 550));
-    }
-
-    final demoRecipe = _buildOfflineVideoRecipe(videoCtx);
-    return RecipeImportResult(
-      recipe: demoRecipe,
-      usedLiveGemini: false,
-      statusNote: backendFailureNote != null
-          ? '$backendFailureNote. Showing editable preview — add your Gemini API key in Settings.'
-          : 'Offline preview ready. Add your Gemini API key in Settings for live AI extraction.',
+    // Never fabricate a fake fallback recipe
+    throw RecipeImportException(
+      defaultLinkErrorMessage,
+      technicalDetail: backendFailureNote,
+      suggestPasteText: true,
     );
   }
 
@@ -386,11 +434,19 @@ class GeminiRecipeService {
     void Function(ImportStage stage)? onStageChanged,
     bool simulateLatency = true,
   }) async {
+    final cleanText = rawText.trim();
+    if (cleanText.length < 12) {
+      throw const RecipeImportException(
+        'Paste a full recipe with ingredients and steps to format it.',
+        suggestPasteText: false,
+      );
+    }
+
     final effectiveKey = resolveApiKey(apiKey);
 
     onStageChanged?.call(ImportStage.readingTranscript);
     if (simulateLatency) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await Future<void>.delayed(const Duration(milliseconds: 350));
     }
 
     onStageChanged?.call(ImportStage.extractingIngredients);
@@ -398,7 +454,7 @@ class GeminiRecipeService {
       try {
         final (recipe, modelUsed) = await _callGeminiStructuredOutput(
           apiKey: effectiveKey,
-          prompt: _buildRawTextPrompt(rawText),
+          prompt: _buildRawTextPrompt(cleanText),
           sourceType: RecipeSourceType.textPaste,
           onMappingStage: () => onStageChanged?.call(ImportStage.mappingTimestamps),
         );
@@ -406,34 +462,26 @@ class GeminiRecipeService {
           recipe: recipe,
           usedLiveGemini: true,
           modelUsed: modelUsed,
-          statusNote: 'Structured with $modelUsed.',
+          statusNote: 'Formatted from pasted text',
         );
-      } catch (e) {
-        onStageChanged?.call(ImportStage.mappingTimestamps);
-        final parsed = parseRawTextLocally(rawText);
-        return RecipeImportResult(
-          recipe: parsed,
-          usedLiveGemini: false,
-          statusNote:
-              'Gemini API error ($e) — formatted locally with gram conversions & auto-timers.',
-        );
+      } catch (_) {
+        // Fall through to deterministic local parser for user's real pasted text
       }
     }
 
     if (simulateLatency) {
-      await Future<void>.delayed(const Duration(milliseconds: 600));
+      await Future<void>.delayed(const Duration(milliseconds: 350));
     }
     onStageChanged?.call(ImportStage.mappingTimestamps);
     if (simulateLatency) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
     }
 
-    final parsed = parseRawTextLocally(rawText);
+    final parsed = parseRawTextLocally(cleanText);
     return RecipeImportResult(
       recipe: parsed,
       usedLiveGemini: false,
-      statusNote:
-          'Formatted locally with gram conversions, inline amounts & auto-timers. Add a Gemini API key in Settings for AI extraction.',
+      statusNote: 'Formatted from pasted text',
     );
   }
 
@@ -1000,32 +1048,11 @@ $_promptJsonContract''';
       }
     }
 
-    // Parse ingredients with gram equivalents
+    // Parse ingredients with gram equivalents — never inject dummy ingredients
     final ingredients = <RecipeIngredient>[];
     for (var i = 0; i < ingredientLines.length; i++) {
       final parsed = _parseIngredientLine(ingredientLines[i], '${recipeId}_ing_$i');
       if (parsed != null) ingredients.add(parsed);
-    }
-
-    if (ingredients.isEmpty) {
-      ingredients.addAll([
-        RecipeIngredient(
-          id: '${recipeId}_ing_0',
-          name: 'Olive oil',
-          quantity: 1,
-          unit: 'tbsp',
-          grams: 14,
-          aisle: 'Pantry',
-        ),
-        RecipeIngredient(
-          id: '${recipeId}_ing_1',
-          name: 'Garlic cloves',
-          quantity: 2,
-          unit: 'cloves',
-          grams: 8,
-          aisle: 'Produce',
-        ),
-      ]);
     }
 
     // Parse steps, inject inline dynamic amount tokens, and auto-detect timers
@@ -1057,7 +1084,7 @@ $_promptJsonContract''';
     return Recipe(
       id: recipeId,
       title: title,
-      subtitle: 'Auto-formatted from pasted text with gram conversions & timers.',
+      subtitle: 'Formatted from pasted recipe notes.',
       accentGradientColors: _paletteForCategories(categories),
       coverEmoji: _emojiForCategories(categories),
       sourceType: RecipeSourceType.textPaste,
@@ -1071,295 +1098,6 @@ $_promptJsonContract''';
       ingredients: ingredients,
       steps: steps,
       createdAt: now,
-    );
-  }
-
-  /// Generates a realistic timestamped video recipe preview when offline / without an API key.
-  Recipe _buildOfflineVideoRecipe(ExtractedVideoContext ctx) {
-    final now = DateTime.now();
-    final id = 'rec_${now.millisecondsSinceEpoch}';
-    final lowerUrl = '${ctx.url} ${ctx.titleHint}'.toLowerCase();
-
-    if (lowerUrl.contains('pasta') ||
-        lowerUrl.contains('vodka') ||
-        lowerUrl.contains('rigatoni') ||
-        ctx.sourceType == RecipeSourceType.instagram) {
-      return Recipe(
-        id: id,
-        title: ctx.titleHint.isNotEmpty
-            ? ctx.titleHint
-            : 'Spicy Chili-Garlic Creamy Vodka Rigatoni',
-        subtitle: 'Silky caramelized tomato-cream pasta imported from ${ctx.sourceType.label}.',
-        coverImageUrl: ctx.thumbnailUrl ??
-            'https://images.unsplash.com/photo-1621996346565-e3dbc646d9a9?auto=format&fit=crop&w=1000&q=80',
-        accentGradientColors: const [0xFFD64531, 0xFF7B241C],
-        coverEmoji: '🍝',
-        sourceType: ctx.sourceType,
-        sourceUrl: ctx.url,
-        sourceCreator: ctx.creatorHint,
-        prepMinutes: 8,
-        cookMinutes: 16,
-        difficulty: RecipeDifficulty.easy,
-        servings: 2,
-        categories: const ['Pasta', 'Quick Meals', 'Vegetarian'],
-        createdAt: now,
-        ingredients: [
-          RecipeIngredient(
-            id: '${id}_i1',
-            name: 'Rigatoni pasta',
-            quantity: 8,
-            unit: 'oz',
-            grams: 225,
-            aisle: 'Pantry',
-            substitutions: const [
-              IngredientSubstitution(
-                name: 'Penne or paccheri',
-                ratio: '1:1',
-                note: 'Any ridged tube pasta traps the creamy sauce.',
-              ),
-            ],
-          ),
-          RecipeIngredient(
-            id: '${id}_i2',
-            name: 'Double-concentrated tomato paste',
-            quantity: 3,
-            unit: 'tbsp',
-            grams: 48,
-            aisle: 'Pantry',
-          ),
-          RecipeIngredient(
-            id: '${id}_i3',
-            name: 'Heavy cream',
-            quantity: 0.5,
-            unit: 'cup',
-            grams: 120,
-            aisle: 'Dairy',
-            substitutions: const [
-              IngredientSubstitution(
-                name: 'Mascarpone cheese',
-                ratio: '⅓ cup + pasta water',
-                note: 'Extra glossy restaurant finish.',
-              ),
-            ],
-          ),
-          RecipeIngredient(
-            id: '${id}_i4',
-            name: 'Unsalted butter',
-            quantity: 2,
-            unit: 'tbsp',
-            grams: 28,
-            aisle: 'Dairy',
-          ),
-          RecipeIngredient(
-            id: '${id}_i5',
-            name: 'Parmigiano-Reggiano (grated)',
-            quantity: 0.5,
-            unit: 'cup',
-            grams: 45,
-            aisle: 'Dairy',
-          ),
-          RecipeIngredient(
-            id: '${id}_i6',
-            name: 'Calabrian chili flakes',
-            quantity: 1,
-            unit: 'tsp',
-            grams: 3,
-            aisle: 'Spices',
-          ),
-        ],
-        steps: [
-          RecipeStep(
-            id: '${id}_s1',
-            stepNumber: 1,
-            title: 'Boil Rigatoni to Al Dente',
-            instruction:
-                'Cook {{amt:8|oz|225|rigatoni pasta}} in heavily salted boiling water for 10 minutes until just shy of al dente. Reserve ½ cup starchy pasta water before draining.',
-            timestamp: const VideoTimestampClip(
-              startSeconds: 2,
-              endSeconds: 14,
-              caption: 'Salting pasta water & pulling rigatoni 1 min early',
-              visualCue: 'Bite a tube — a tiny white hairline should remain inside.',
-            ),
-            timers: [
-              StepTimerConfig(
-                id: '${id}_t1',
-                label: 'Boil Rigatoni',
-                durationSeconds: 600,
-                triggerCue: 'Boiling detected (10 min)',
-              ),
-            ],
-          ),
-          RecipeStep(
-            id: '${id}_s2',
-            stepNumber: 2,
-            title: 'Caramelize Tomato Paste',
-            instruction:
-                'Melt {{amt:2|tbsp|28|butter}} over medium heat, add {{amt:3|tbsp|48|tomato paste}} and {{amt:1|tsp|3|chili flakes}}, and cook for 3 minutes until darkened to brick-red.',
-            timestamp: const VideoTimestampClip(
-              startSeconds: 15,
-              endSeconds: 31,
-              caption: 'Toasting tomato paste to unlock sweet umami',
-              visualCue: 'Paste shifts from bright scarlet to deep rust-red.',
-            ),
-            timers: [
-              StepTimerConfig(
-                id: '${id}_t2',
-                label: 'Caramelize Paste',
-                durationSeconds: 180,
-                triggerCue: 'Cooking duration detected (3 min)',
-              ),
-            ],
-          ),
-          RecipeStep(
-            id: '${id}_s3',
-            stepNumber: 3,
-            title: 'Emulsify Cream & Toss',
-            instruction:
-                'Swirl in {{amt:0.5|cup|120|heavy cream}} and simmer 2 minutes. Toss in the rigatoni, {{amt:0.5|cup|45|grated parmesan}}, and splashes of pasta water until glossy.',
-            timestamp: const VideoTimestampClip(
-              startSeconds: 32,
-              endSeconds: 51,
-              caption: 'Emulsifying sauce with starchy pasta water',
-              visualCue: 'Sauce clings tightly to every rigatoni ridge.',
-            ),
-            timers: [
-              StepTimerConfig(
-                id: '${id}_t3',
-                label: 'Simmer Sauce',
-                durationSeconds: 120,
-                triggerCue: 'Simmering detected (2 min)',
-              ),
-            ],
-          ),
-        ],
-      );
-    }
-
-    return Recipe(
-      id: id,
-      title: ctx.titleHint.isNotEmpty
-          ? ctx.titleHint
-          : 'Crispy Chili-Oil Scallion Smash Noodles',
-      subtitle: '10-minute aromatic noodle bowl extracted from ${ctx.sourceType.label}.',
-      coverImageUrl: ctx.thumbnailUrl ??
-          'https://images.unsplash.com/photo-1569718212165-3a8278d5f624?auto=format&fit=crop&w=1000&q=80',
-      accentGradientColors: const [0xFFCC4B24, 0xFF5A1D12],
-      coverEmoji: '🍜',
-      sourceType: ctx.sourceType,
-      sourceUrl: ctx.url,
-      sourceCreator: ctx.creatorHint,
-      prepMinutes: 6,
-      cookMinutes: 8,
-      difficulty: RecipeDifficulty.easy,
-      servings: 2,
-      categories: const ['Quick Meals', 'Asian', 'Noodles'],
-      createdAt: now,
-      ingredients: [
-        RecipeIngredient(
-          id: '${id}_i1',
-          name: 'Wide wheat knife-cut noodles',
-          quantity: 7,
-          unit: 'oz',
-          grams: 200,
-          aisle: 'International',
-          substitutions: const [
-            IngredientSubstitution(
-              name: 'Udon or ramen noodles',
-              ratio: '1:1',
-              note: 'Rinse briefly only if starch feels too thick.',
-            ),
-          ],
-        ),
-        RecipeIngredient(
-          id: '${id}_i2',
-          name: 'Scallions (whites & greens separated)',
-          quantity: 4,
-          unit: 'stalks',
-          grams: 60,
-          aisle: 'Produce',
-        ),
-        RecipeIngredient(
-          id: '${id}_i3',
-          name: 'Neutral oil (for sizzling)',
-          quantity: 3,
-          unit: 'tbsp',
-          grams: 42,
-          aisle: 'Pantry',
-        ),
-        RecipeIngredient(
-          id: '${id}_i4',
-          name: 'Korean chili flakes (gochugaru)',
-          quantity: 1.5,
-          unit: 'tbsp',
-          grams: 12,
-          aisle: 'Spices',
-        ),
-        RecipeIngredient(
-          id: '${id}_i5',
-          name: 'Soy sauce + black vinegar',
-          quantity: 3,
-          unit: 'tbsp',
-          grams: 45,
-          aisle: 'International',
-        ),
-      ],
-      steps: [
-        RecipeStep(
-          id: '${id}_s1',
-          stepNumber: 1,
-          title: 'Boil Noodles Until Chewy',
-          instruction:
-              'Boil {{amt:7|oz|200|knife-cut noodles}} for 5 minutes until springy and chewy, then drain cleanly into a heatproof serving bowl.',
-          timestamp: const VideoTimestampClip(
-            startSeconds: 3,
-            endSeconds: 16,
-            caption: 'Cooking wide ribbon noodles until bouncy',
-            visualCue: 'Edges turn slightly translucent with a firm bite.',
-          ),
-          timers: [
-            StepTimerConfig(
-              id: '${id}_t1',
-              label: 'Boil Noodles',
-              durationSeconds: 300,
-              triggerCue: 'Boiling detected (5 min)',
-            ),
-          ],
-        ),
-        RecipeStep(
-          id: '${id}_s2',
-          stepNumber: 2,
-          title: 'Build Aromatics Pile & Sizzle',
-          instruction:
-              'Pile {{amt:4|stalks|60|chopped scallions}} and {{amt:1.5|tbsp|12|chili flakes}} right on top of the noodles. Heat {{amt:3|tbsp|42|neutral oil}} for 90 seconds until wispy hot, then pour directly over the pile to sizzle.',
-          timestamp: const VideoTimestampClip(
-            startSeconds: 17,
-            endSeconds: 35,
-            caption: 'Pouring smoking hot oil over chili & scallions',
-            visualCue: 'Instant crackling aroma blooms as the chili oil turns crimson.',
-          ),
-          timers: [
-            StepTimerConfig(
-              id: '${id}_t2',
-              label: 'Heat Sizzle Oil',
-              durationSeconds: 90,
-              triggerCue: 'Heating detected (90 sec)',
-            ),
-          ],
-        ),
-        RecipeStep(
-          id: '${id}_s3',
-          stepNumber: 3,
-          title: 'Dress & Toss Rapidly',
-          instruction:
-              'Pour in {{amt:3|tbsp|45|soy sauce & black vinegar}} and toss thoroughly with chopsticks for 30 seconds until every ribbon gleams.',
-          timestamp: const VideoTimestampClip(
-            startSeconds: 36,
-            endSeconds: 48,
-            caption: 'Tossing glossy chili-oil ribbons to serve',
-            visualCue: 'Serve immediately while fragrant and hot.',
-          ),
-        ),
-      ],
     );
   }
 

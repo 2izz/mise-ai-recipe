@@ -6,11 +6,9 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/recipe.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
-import '../widgets/bouncy_tap.dart';
-import '../widgets/confetti_celebration.dart';
 import '../widgets/floating_timer_bar.dart';
 import '../widgets/inline_step_text.dart';
-import '../widgets/kawaii_pot_mascot.dart';
+import '../widgets/tactile_press.dart';
 import '../widgets/video_clip_player.dart';
 
 class CookModeScreen extends StatefulWidget {
@@ -636,27 +634,33 @@ class _CookModeScreenState extends State<CookModeScreen>
                 children: [
                   Expanded(
                     flex: 4,
-                    child: OutlinedButton.icon(
-                      onPressed: _currentIndex > 0 ? _goPrevious : null,
-                      icon: const Icon(Icons.arrow_back_rounded, size: 18),
-                      label: const Text('Previous'),
+                    child: TactilePress(
+                      onTap: _currentIndex > 0 ? _goPrevious : null,
+                      child: OutlinedButton.icon(
+                        onPressed: _currentIndex > 0 ? _goPrevious : null,
+                        icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                        label: const Text('Previous'),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 12),
                   Expanded(
                     flex: 6,
-                    child: FilledButton.icon(
-                      onPressed: () => _goNext(recipe),
-                      icon: Icon(
-                        _currentIndex == recipe.steps.length - 1
-                            ? Icons.check_circle_rounded
-                            : Icons.arrow_forward_rounded,
-                        size: 20,
-                      ),
-                      label: Text(
-                        _currentIndex == recipe.steps.length - 1
-                            ? 'Finish Dish'
-                            : 'Next Step',
+                    child: TactilePress(
+                      onTap: () => _goNext(recipe),
+                      child: FilledButton.icon(
+                        onPressed: () => _goNext(recipe),
+                        icon: Icon(
+                          _currentIndex == recipe.steps.length - 1
+                              ? Icons.check_circle_rounded
+                              : Icons.arrow_forward_rounded,
+                          size: 20,
+                        ),
+                        label: Text(
+                          _currentIndex == recipe.steps.length - 1
+                              ? 'Finish Dish'
+                              : 'Next Step',
+                        ),
                       ),
                     ),
                   ),
@@ -669,269 +673,159 @@ class _CookModeScreenState extends State<CookModeScreen>
     );
   }
 
-  /// Celebratory Completion Recap ("Dish Complete!") with animated Canvas
-  /// confetti, cheering Miso pot mascot, cute interactive rating stickers,
-  /// cooking notes, and optional photo log.
+  /// Calm, editorial Dish Complete recap with star rating, cooking notes, and optional photo log.
   Widget _buildCompletionRecap(
     BuildContext context,
     Recipe recipe,
     ThemeData theme,
   ) {
-    final isDark = theme.brightness == Brightness.dark;
-    const stickers = <(int rating, String emoji, String label)>[
-      (1, '🧂', 'Needs Salt'),
-      (2, '🥄', 'Okay-ish'),
-      (3, '😋', 'Tasty!'),
-      (4, '🌟', 'So Good!'),
-      (5, '👨‍🍳', "Chef's Kiss!"),
-    ];
-
-    final activeSticker = stickers.firstWhere(
-      (s) => s.$1 == _rating,
-      orElse: () => stickers.last,
-    );
-
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_rounded),
           onPressed: () => setState(() => _isComplete = false),
         ),
-        title: const Text('Cook Complete 🎉'),
+        title: const Text('Cook Recap'),
       ),
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          // Animated Canvas Confetti Shower
-          const ConfettiCelebration(),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(22, 16, 22, 32),
+          child: Column(
+            children: [
+              Container(
+                width: 64,
+                height: 64,
+                decoration: AppTheme.editorialCard(context, radius: 20),
+                child: Icon(
+                  Icons.check_rounded,
+                  size: 30,
+                  color: theme.colorScheme.secondary,
+                ),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                'Dish Complete',
+                style: theme.textTheme.displaySmall,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'You finished ${recipe.title}. Rate how it turned out and save any notes for next time.',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onSurface.withValues(alpha: 0.7),
+                ),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 22),
 
-          SafeArea(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(22, 12, 22, 32),
-              child: Column(
-                children: [
-                  // Happy Cheering Mascot Badge
-                  TweenAnimationBuilder<double>(
-                    tween: Tween(begin: 0.65, end: 1.0),
-                    duration: const Duration(milliseconds: 520),
-                    curve: Curves.elasticOut,
-                    builder: (context, scale, child) =>
-                        Transform.scale(scale: scale, child: child),
-                    child: Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.surface,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: AppTheme.butter,
-                          width: 3,
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: AppTheme.butter.withValues(alpha: 0.35),
-                            blurRadius: 24,
-                            spreadRadius: 2,
-                          ),
-                        ],
-                      ),
-                      child: const KawaiiPotMascot(
-                        size: 122,
-                        mood: MascotMood.cheering,
-                      ),
+              // Editorial Star Rating Card
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 14),
+                decoration: AppTheme.editorialCard(context, radius: 16),
+                child: Column(
+                  children: [
+                    Text(
+                      'Rating ($_rating/5)',
+                      style: AppTheme.tabular(theme.textTheme.labelLarge),
                     ),
-                  ),
-                  const SizedBox(height: 14),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AppTheme.matcha.withValues(alpha: 0.22),
-                      borderRadius: BorderRadius.circular(99),
-                    ),
-                    child: Text(
-                      '${recipe.coverEmoji}  YUM! YOU DID IT!',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: AppTheme.matchaDeep,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Text(
-                    'Dish Complete!',
-                    style: theme.textTheme.displaySmall?.copyWith(fontSize: 32),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'You finished ${recipe.title}. Pick a cute rating sticker and jot down any cozy kitchen notes.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(alpha: 0.74),
-                    ),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 20),
-
-                  // Cute Interactive Recipe Rating Stickers
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(14),
-                    decoration: AppTheme.bentoDecoration(
-                      context,
-                      radius: 24,
-                      bottomDepth: 4,
-                    ),
-                    child: Column(
+                    const SizedBox(height: 10),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Text(
-                          '${activeSticker.$2} ${activeSticker.$3} ($_rating/5 ★)',
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w800,
-                            color: theme.colorScheme.primary,
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Wrap(
-                          alignment: WrapAlignment.center,
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (final (star, emoji, label) in stickers)
-                              BouncyTap(
-                                pressedScale: 0.9,
-                                onTap: () => setState(() => _rating = star),
-                                child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 240),
-                                  curve: Curves.easeOutBack,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 11,
-                                    vertical: 8,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: _rating == star
-                                        ? AppTheme.butter.withValues(
-                                            alpha: isDark ? 0.3 : 0.55,
-                                          )
-                                        : theme
-                                            .colorScheme.surfaceContainerHighest
-                                            .withValues(alpha: 0.55),
-                                    borderRadius: BorderRadius.circular(18),
-                                    border: Border.all(
-                                      color: _rating == star
-                                          ? AppTheme.butterDeep
-                                          : theme.colorScheme.outlineVariant,
-                                      width: _rating == star ? 2 : 1.2,
-                                    ),
-                                  ),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        emoji,
-                                        style: TextStyle(
-                                          fontSize: _rating == star ? 24 : 20,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        label,
-                                        style: theme.textTheme.labelMedium
-                                            ?.copyWith(
-                                          fontSize: 10.5,
-                                          fontWeight: _rating == star
-                                              ? FontWeight.w800
-                                              : FontWeight.w600,
-                                          color: _rating == star
-                                              ? (isDark
-                                                  ? AppTheme.butter
-                                                  : AppTheme.butterInk)
-                                              : null,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-
-                  // Cooking Notes Input
-                  TextField(
-                    controller: _recapNotesCtrl,
-                    minLines: 3,
-                    maxLines: 5,
-                    decoration: const InputDecoration(
-                      labelText: 'Cooking Notes (optional)',
-                      hintText:
-                          'e.g., Added extra chili flakes — baked 1 min less…',
-                      alignLabelWithHint: true,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Optional Photo Log Card
-                  BouncyTap(
-                    onTap: _pickPhoto,
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: AppTheme.bentoDecoration(
-                        context,
-                        borderColor: _photoPath != null ? AppTheme.matcha : null,
-                        radius: 20,
-                        bottomDepth: 3,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            _photoPath != null
-                                ? Icons.check_circle_rounded
-                                : Icons.add_a_photo_outlined,
-                            color: _photoPath != null
-                                ? AppTheme.matcha
-                                : theme.colorScheme.primary,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(
-                              _photoPath != null
-                                  ? 'Photo attached to Cook Log 📸'
-                                  : 'Add Dish Photo to Cook Log (optional)',
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontSize: 14,
+                        for (var star = 1; star <= 5; star++)
+                          TactilePress(
+                            onTap: () => setState(() => _rating = star),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                              child: Icon(
+                                star <= _rating
+                                    ? Icons.star_rounded
+                                    : Icons.star_outline_rounded,
+                                size: 34,
+                                color: star <= _rating
+                                    ? theme.colorScheme.primary
+                                    : theme.colorScheme.onSurface
+                                        .withValues(alpha: 0.25),
                               ),
                             ),
                           ),
-                          const Icon(Icons.chevron_right_rounded),
-                        ],
-                      ),
+                      ],
                     ),
-                  ),
-                  const SizedBox(height: 24),
-
-                  SizedBox(
-                    width: double.infinity,
-                    child: BouncyTap(
-                      onTap: () => _finishAndSaveRecap(recipe),
-                      child: FilledButton.icon(
-                        onPressed: () => _finishAndSaveRecap(recipe),
-                        icon: const Icon(Icons.done_all_rounded),
-                        label: const Text('Save Recap & Return'),
-                      ),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
+              const SizedBox(height: 16),
+
+              // Cooking Notes Input
+              TextField(
+                controller: _recapNotesCtrl,
+                minLines: 3,
+                maxLines: 5,
+                decoration: const InputDecoration(
+                  labelText: 'Cooking Notes (optional)',
+                  hintText: 'Adjustments, timing tweaks, or serving notes...',
+                  alignLabelWithHint: true,
+                ),
+              ),
+              const SizedBox(height: 14),
+
+              // Optional Photo Log Card
+              TactilePress(
+                onTap: _pickPhoto,
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: AppTheme.editorialCard(
+                    context,
+                    borderColor: _photoPath != null
+                        ? theme.colorScheme.secondary
+                        : null,
+                    radius: 14,
+                    elevated: false,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _photoPath != null
+                            ? Icons.check_circle_rounded
+                            : Icons.add_a_photo_outlined,
+                        size: 20,
+                        color: _photoPath != null
+                            ? theme.colorScheme.secondary
+                            : theme.colorScheme.primary,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          _photoPath != null
+                              ? 'Photo attached to Cook Log'
+                              : 'Add Dish Photo (optional)',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right_rounded, size: 20),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 24),
+
+              SizedBox(
+                width: double.infinity,
+                child: TactilePress(
+                  onTap: () => _finishAndSaveRecap(recipe),
+                  child: FilledButton(
+                    onPressed: () => _finishAndSaveRecap(recipe),
+                    child: const Text('Save Recap & Return'),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

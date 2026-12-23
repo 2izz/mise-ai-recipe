@@ -1,204 +1,238 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-/// Cozy "Kawaii Café" design system for Mise AI — inspired by Duolingo's
-/// tactile warmth and charming Japanese/Korean café aesthetics.
+/// Editorial culinary design system inspired by Mela and NYT Cooking:
+/// - Fraunces editorial serif headings paired with Inter body & tabular numerals
+/// - Warm Alabaster (#FAF8F5) / Pure White (#FFFFFF) surfaces with 0.5px hairline borders (#E6E0D6)
+/// - Deep Espresso ink (#1C1917) and a single muted Terracotta accent (#C85A32)
+/// - Matching warm dark editorial mode (#141210 / #1E1B18)
 class AppTheme {
-  // Brand & Café Accents
-  static const Color coral = Color(0xFFFF6B6B);
-  static const Color coralDeep = Color(0xFFE05252);
-  static const Color coralSoft = Color(0xFFFFE5E5);
-  static const Color matcha = Color(0xFF6BCB77);
-  static const Color matchaDeep = Color(0xFF4CA858);
-  static const Color butter = Color(0xFFFFD93D);
-  static const Color butterDeep = Color(0xFFE0B81D);
-  static const Color butterInk = Color(0xFF664800);
-  static const Color berry = Color(0xFFFF85A1);
+  // Primary Editorial Accent (Muted Terracotta)
+  static const Color terracotta = Color(0xFFC85A32);
+  static const Color terracottaDeep = Color(0xFFA84622);
+  static const Color terracottaDarkMode = Color(0xFFDF7850);
 
-  // Cozy Cream Palette (Default Light Mode)
-  static const Color creamBg = Color(0xFFFFF9F2);
-  static const Color creamSurface = Color(0xFFFFFFFF);
-  static const Color creamSurfaceAlt = Color(0xFFFFF1E2);
-  static const Color toastedBorder = Color(0xFFF0E4D7);
-  static const Color toastedBottomBorder = Color(0xFFE3D0BC);
-  static const Color cocoaInk = Color(0xFF33261F);
-  static const Color latteMuted = Color(0xFF8B7668);
+  // Subtle Semantic Tones
+  static const Color sage = Color(0xFF4E7A5B);
+  static const Color sageDeep = Color(0xFF3A6046);
+  static const Color ochre = Color(0xFFD4A34A);
+  static const Color ochreInk = Color(0xFF5C4312);
+  static const Color errorRed = Color(0xFFC0392B);
+  static const Color errorRedDark = Color(0xFFE0665B);
 
-  // Cozy Espresso Palette (Dark Mode)
-  static const Color espressoBg = Color(0xFF1E1916);
-  static const Color caramelSurface = Color(0xFF2A231F);
-  static const Color caramelSurfaceAlt = Color(0xFF372E28);
-  static const Color mochaBorder = Color(0xFF473B34);
-  static const Color mochaBottomBorder = Color(0xFF14100E);
-  static const Color creamInk = Color(0xFFFFF6EC);
-  static const Color caramelMuted = Color(0xFFBCA89A);
+  // Editorial Light Palette
+  static const Color alabasterBg = Color(0xFFFAF8F5);
+  static const Color pureWhite = Color(0xFFFFFFFF);
+  static const Color warmStoneSurface = Color(0xFFF3EFE9);
+  static const Color hairlineLight = Color(0xFFE6E0D6);
+  static const Color espressoInk = Color(0xFF1C1917);
+  static const Color mutedStone = Color(0xFF78716C);
 
-  /// Tactile 3D bottom lip color for Bento cards and bubbly pills.
-  static Color cardBottomLip(BuildContext context) {
+  // Editorial Dark Palette
+  static const Color charcoalBg = Color(0xFF141210);
+  static const Color charcoalSurface = Color(0xFF1E1B18);
+  static const Color charcoalSurfaceAlt = Color(0xFF282420);
+  static const Color hairlineDark = Color(0xFF302B26);
+  static const Color parchmentInk = Color(0xFFF5F2ED);
+  static const Color warmGrayMuted = Color(0xFFA8A29E);
+
+  // Legacy color aliases mapped cleanly onto the editorial palette
+  static const Color coral = terracotta;
+  static const Color coralDeep = terracottaDeep;
+  static const Color matcha = sage;
+  static const Color matchaDeep = sageDeep;
+  static const Color butter = ochre;
+  static const Color butterDeep = ochre;
+  static const Color butterInk = ochreInk;
+  static const Color creamBg = alabasterBg;
+  static const Color creamSurface = pureWhite;
+  static const Color creamSurfaceAlt = warmStoneSurface;
+  static const Color toastedBorder = hairlineLight;
+  static const Color espressoBg = charcoalBg;
+  static const Color caramelSurface = charcoalSurface;
+  static const Color caramelSurfaceAlt = charcoalSurfaceAlt;
+  static const Color mochaBorder = hairlineDark;
+
+  /// Crisp 0.5px hairline border color for the active brightness.
+  static Color hairline(BuildContext context) {
     return Theme.of(context).brightness == Brightness.dark
-        ? mochaBottomBorder
-        : toastedBottomBorder;
+        ? hairlineDark
+        : hairlineLight;
   }
 
-  /// Cozy café border decoration with subtle 3D Duolingo-style bottom depth.
+  /// Editorial elevated card decoration: pure white (or warm charcoal) surface,
+  /// crisp 0.5px hairline border, and subtle diffused elevation (blurRadius 16, 4% black).
+  static BoxDecoration editorialCard(
+    BuildContext context, {
+    Color? color,
+    Color? borderColor,
+    double radius = 16,
+    bool elevated = true,
+  }) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    return BoxDecoration(
+      color: color ?? theme.colorScheme.surface,
+      borderRadius: BorderRadius.circular(radius),
+      border: Border.all(
+        color: borderColor ?? (isDark ? hairlineDark : hairlineLight),
+        width: 0.5,
+      ),
+      boxShadow: elevated
+          ? [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.24 : 0.04),
+                blurRadius: 16,
+                offset: const Offset(0, 4),
+              ),
+            ]
+          : null,
+    );
+  }
+
+  /// Unified card helper forwarding to [editorialCard] for clean consistency.
   static BoxDecoration bentoDecoration(
     BuildContext context, {
     Color? color,
     Color? borderColor,
     Color? lipColor,
-    double radius = 24,
-    double bottomDepth = 4,
+    double radius = 16,
+    double bottomDepth = 0,
   }) {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    final bg = color ?? theme.colorScheme.surface;
-    final border = borderColor ?? (isDark ? mochaBorder : toastedBorder);
-    final lip = lipColor ?? (isDark ? mochaBottomBorder : toastedBottomBorder);
-
-    return BoxDecoration(
-      color: bg,
-      borderRadius: BorderRadius.circular(radius),
-      border: Border.all(color: border, width: 1.5),
-      boxShadow: [
-        BoxShadow(
-          color: lip,
-          offset: Offset(0, bottomDepth),
-          blurRadius: 0,
-        ),
-        BoxShadow(
-          color: (isDark ? Colors.black : const Color(0xFF8D6B4F))
-              .withValues(alpha: isDark ? 0.25 : 0.06),
-          offset: const Offset(0, 10),
-          blurRadius: 18,
-          spreadRadius: -4,
-        ),
-      ],
+    return editorialCard(
+      context,
+      color: color,
+      borderColor: borderColor,
+      radius: radius,
     );
   }
 
-  /// Maps recipe categories to playful food emojis for category chips & badges.
-  static String categoryEmoji(String category) {
-    final c = category.toLowerCase().trim();
-    if (c == 'all') return '✨';
-    if (c.contains('chicken')) return '🍗';
-    if (c.contains('baking') || c.contains('cake') || c.contains('bread')) {
-      return '🍰';
-    }
-    if (c.contains('dessert') || c.contains('sweet') || c.contains('cookie')) {
-      return '🍪';
-    }
-    if (c.contains('quick') || c.contains('fast')) return '⚡';
-    if (c.contains('asian') || c.contains('noodle') || c.contains('ramen')) {
-      return '🍜';
-    }
-    if (c.contains('seafood') || c.contains('fish') || c.contains('salmon')) {
-      return '🐟';
-    }
-    if (c.contains('pasta') || c.contains('italian')) return '🍝';
-    if (c.contains('protein')) return '💪';
-    if (c.contains('one-pan') || c.contains('skillet')) return '🍳';
-    if (c.contains('veg') || c.contains('salad')) return '🥗';
-    if (c.contains('weekend') || c.contains('brunch')) return '🥞';
-    if (c.contains('breakfast')) return '🥐';
-    if (c.contains('soup') || c.contains('stew')) return '🍲';
-    return '🍽️';
+  static Color cardBottomLip(BuildContext context) => Colors.transparent;
+
+  /// Understated text style with tabular numerals for measurements and countdowns.
+  static TextStyle tabular(TextStyle? base) {
+    return (base ?? const TextStyle()).copyWith(
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
   }
+
+  /// Kept empty intentionally so category tags stay crisp, editorial, and uncluttered.
+  static String categoryEmoji(String category) => '';
 
   static ThemeData light() {
     final base = ThemeData(
       useMaterial3: true,
       brightness: Brightness.light,
       colorScheme: ColorScheme.fromSeed(
-        seedColor: coral,
+        seedColor: terracotta,
         brightness: Brightness.light,
-        primary: coral,
+        primary: terracotta,
         onPrimary: Colors.white,
-        secondary: matcha,
-        onSecondary: const Color(0xFF0E3315),
-        tertiary: butter,
-        onTertiary: butterInk,
-        surface: creamSurface,
-        onSurface: cocoaInk,
-        surfaceContainerHighest: creamSurfaceAlt,
-        outlineVariant: toastedBorder,
+        secondary: sage,
+        onSecondary: Colors.white,
+        tertiary: ochre,
+        onTertiary: ochreInk,
+        error: errorRed,
+        onError: Colors.white,
+        surface: pureWhite,
+        onSurface: espressoInk,
+        surfaceContainerHighest: warmStoneSurface,
+        outlineVariant: hairlineLight,
       ),
-      scaffoldBackgroundColor: creamBg,
+      scaffoldBackgroundColor: alabasterBg,
     );
 
-    final textTheme = _buildTextTheme(base.textTheme, cocoaInk, latteMuted);
+    final textTheme = _buildTextTheme(base.textTheme, espressoInk, mutedStone);
 
     return base.copyWith(
       textTheme: textTheme,
+      dividerTheme: const DividerThemeData(
+        color: hairlineLight,
+        thickness: 0.5,
+        space: 1,
+      ),
       appBarTheme: AppBarTheme(
-        backgroundColor: creamBg,
-        foregroundColor: cocoaInk,
+        backgroundColor: alabasterBg,
+        foregroundColor: espressoInk,
         elevation: 0,
         scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: textTheme.headlineSmall,
       ),
       cardTheme: CardThemeData(
-        color: creamSurface,
+        color: pureWhite,
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(24),
-          side: const BorderSide(color: toastedBorder, width: 1.5),
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: hairlineLight, width: 0.5),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: creamSurface,
-        hintStyle: textTheme.bodyMedium?.copyWith(color: latteMuted),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+        fillColor: pureWhite,
+        hintStyle: textTheme.bodyMedium?.copyWith(color: mutedStone),
+        labelStyle: textTheme.bodyMedium?.copyWith(color: mutedStone),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(20),
-          borderSide: const BorderSide(color: toastedBorder, width: 1.5),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: hairlineLight, width: 1.0),
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(20),
-          borderSide: const BorderSide(color: toastedBorder, width: 1.5),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: hairlineLight, width: 1.0),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(20),
-          borderSide: const BorderSide(color: coral, width: 2),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: terracotta, width: 1.5),
+        ),
+        errorBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: errorRed, width: 1.5),
+        ),
+        focusedErrorBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: errorRed, width: 1.8),
         ),
       ),
       chipTheme: base.chipTheme.copyWith(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-        side: const BorderSide(color: toastedBorder, width: 1.3),
-        backgroundColor: creamSurface,
+        side: const BorderSide(color: hairlineLight, width: 0.5),
+        backgroundColor: pureWhite,
+        labelStyle: textTheme.labelMedium?.copyWith(color: espressoInk),
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: coral,
+          backgroundColor: terracotta,
           foregroundColor: Colors.white,
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          textStyle: GoogleFonts.fredoka(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: GoogleFonts.inter(
             fontWeight: FontWeight.w600,
-            fontSize: 15.5,
+            fontSize: 15,
+            letterSpacing: -0.1,
           ),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
-          foregroundColor: cocoaInk,
-          backgroundColor: creamSurface,
-          side: const BorderSide(color: toastedBorder, width: 1.6),
+          foregroundColor: espressoInk,
+          backgroundColor: pureWhite,
+          side: const BorderSide(color: hairlineLight, width: 1.0),
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          textStyle: GoogleFonts.fredoka(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: GoogleFonts.inter(
             fontWeight: FontWeight.w600,
             fontSize: 14.5,
+            letterSpacing: -0.1,
           ),
         ),
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: cocoaInk,
-        contentTextStyle: textTheme.bodyMedium?.copyWith(color: creamBg),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        backgroundColor: espressoInk,
+        contentTextStyle: textTheme.bodyMedium?.copyWith(color: alabasterBg),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         behavior: SnackBarBehavior.floating,
       ),
     );
@@ -209,162 +243,187 @@ class AppTheme {
       useMaterial3: true,
       brightness: Brightness.dark,
       colorScheme: ColorScheme.fromSeed(
-        seedColor: coral,
+        seedColor: terracottaDarkMode,
         brightness: Brightness.dark,
-        primary: const Color(0xFFFF7B7B),
-        onPrimary: const Color(0xFF2B0E0E),
-        secondary: const Color(0xFF7BD886),
-        onSecondary: const Color(0xFF0C2B12),
-        tertiary: const Color(0xFFFFE066),
-        onTertiary: const Color(0xFF473200),
-        surface: caramelSurface,
-        onSurface: creamInk,
-        surfaceContainerHighest: caramelSurfaceAlt,
-        outlineVariant: mochaBorder,
+        primary: terracottaDarkMode,
+        onPrimary: const Color(0xFF1A0D08),
+        secondary: const Color(0xFF6FA37E),
+        onSecondary: const Color(0xFF0E2115),
+        tertiary: const Color(0xFFE0B866),
+        onTertiary: const Color(0xFF2B1F06),
+        error: errorRedDark,
+        onError: const Color(0xFF280B08),
+        surface: charcoalSurface,
+        onSurface: parchmentInk,
+        surfaceContainerHighest: charcoalSurfaceAlt,
+        outlineVariant: hairlineDark,
       ),
-      scaffoldBackgroundColor: espressoBg,
+      scaffoldBackgroundColor: charcoalBg,
     );
 
-    final textTheme = _buildTextTheme(base.textTheme, creamInk, caramelMuted);
+    final textTheme = _buildTextTheme(base.textTheme, parchmentInk, warmGrayMuted);
 
     return base.copyWith(
       textTheme: textTheme,
+      dividerTheme: const DividerThemeData(
+        color: hairlineDark,
+        thickness: 0.5,
+        space: 1,
+      ),
       appBarTheme: AppBarTheme(
-        backgroundColor: espressoBg,
-        foregroundColor: creamInk,
+        backgroundColor: charcoalBg,
+        foregroundColor: parchmentInk,
         elevation: 0,
         scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: textTheme.headlineSmall,
       ),
       cardTheme: CardThemeData(
-        color: caramelSurface,
+        color: charcoalSurface,
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(24),
-          side: const BorderSide(color: mochaBorder, width: 1.5),
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: hairlineDark, width: 0.5),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: caramelSurface,
-        hintStyle: textTheme.bodyMedium?.copyWith(color: caramelMuted),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+        fillColor: charcoalSurface,
+        hintStyle: textTheme.bodyMedium?.copyWith(color: warmGrayMuted),
+        labelStyle: textTheme.bodyMedium?.copyWith(color: warmGrayMuted),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(20),
-          borderSide: const BorderSide(color: mochaBorder, width: 1.5),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: hairlineDark, width: 1.0),
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(20),
-          borderSide: const BorderSide(color: mochaBorder, width: 1.5),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: hairlineDark, width: 1.0),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(20),
-          borderSide: const BorderSide(color: Color(0xFFFF7B7B), width: 2),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: terracottaDarkMode, width: 1.5),
+        ),
+        errorBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: errorRedDark, width: 1.5),
+        ),
+        focusedErrorBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: errorRedDark, width: 1.8),
         ),
       ),
       chipTheme: base.chipTheme.copyWith(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-        side: const BorderSide(color: mochaBorder, width: 1.3),
-        backgroundColor: caramelSurface,
+        side: const BorderSide(color: hairlineDark, width: 0.5),
+        backgroundColor: charcoalSurface,
+        labelStyle: textTheme.labelMedium?.copyWith(color: parchmentInk),
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: const Color(0xFFFF7B7B),
-          foregroundColor: const Color(0xFF2B0E0E),
+          backgroundColor: terracottaDarkMode,
+          foregroundColor: const Color(0xFF1A0D08),
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          textStyle: GoogleFonts.fredoka(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: GoogleFonts.inter(
             fontWeight: FontWeight.w600,
-            fontSize: 15.5,
+            fontSize: 15,
+            letterSpacing: -0.1,
           ),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
-          foregroundColor: creamInk,
-          backgroundColor: caramelSurface,
-          side: const BorderSide(color: mochaBorder, width: 1.6),
+          foregroundColor: parchmentInk,
+          backgroundColor: charcoalSurface,
+          side: const BorderSide(color: hairlineDark, width: 1.0),
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          textStyle: GoogleFonts.fredoka(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: GoogleFonts.inter(
             fontWeight: FontWeight.w600,
             fontSize: 14.5,
+            letterSpacing: -0.1,
           ),
         ),
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: caramelSurfaceAlt,
-        contentTextStyle: textTheme.bodyMedium?.copyWith(color: creamInk),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        backgroundColor: charcoalSurfaceAlt,
+        contentTextStyle: textTheme.bodyMedium?.copyWith(color: parchmentInk),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         behavior: SnackBarBehavior.floating,
       ),
     );
   }
 
   static TextTheme _buildTextTheme(TextTheme base, Color ink, Color muted) {
-    final bodyBase = GoogleFonts.plusJakartaSansTextTheme(base);
+    final bodyBase = GoogleFonts.interTextTheme(base);
 
     return bodyBase.copyWith(
-      displaySmall: GoogleFonts.fredoka(
-        fontSize: 28,
+      displaySmall: GoogleFonts.fraunces(
+        fontSize: 30,
+        fontWeight: FontWeight.w600,
+        letterSpacing: -0.6,
+        color: ink,
+        height: 1.12,
+      ),
+      headlineMedium: GoogleFonts.fraunces(
+        fontSize: 24,
+        fontWeight: FontWeight.w600,
+        letterSpacing: -0.4,
+        color: ink,
+        height: 1.18,
+      ),
+      headlineSmall: GoogleFonts.fraunces(
+        fontSize: 20,
         fontWeight: FontWeight.w600,
         letterSpacing: -0.3,
         color: ink,
-        height: 1.15,
+        height: 1.22,
       ),
-      headlineMedium: GoogleFonts.fredoka(
-        fontSize: 23,
+      titleLarge: GoogleFonts.fraunces(
+        fontSize: 18,
         fontWeight: FontWeight.w600,
         letterSpacing: -0.2,
         color: ink,
-        height: 1.2,
-      ),
-      headlineSmall: GoogleFonts.fredoka(
-        fontSize: 19.5,
-        fontWeight: FontWeight.w600,
-        color: ink,
         height: 1.25,
       ),
-      titleLarge: GoogleFonts.fredoka(
-        fontSize: 18,
+      titleMedium: GoogleFonts.inter(
+        fontSize: 15,
         fontWeight: FontWeight.w600,
+        letterSpacing: -0.1,
         color: ink,
       ),
-      titleMedium: GoogleFonts.plusJakartaSans(
-        fontSize: 15.5,
-        fontWeight: FontWeight.w700,
-        color: ink,
-      ),
-      bodyLarge: GoogleFonts.plusJakartaSans(
+      bodyLarge: GoogleFonts.inter(
         fontSize: 16,
-        fontWeight: FontWeight.w500,
+        fontWeight: FontWeight.w400,
+        color: ink,
+        height: 1.55,
+      ),
+      bodyMedium: GoogleFonts.inter(
+        fontSize: 14.5,
+        fontWeight: FontWeight.w400,
         color: ink,
         height: 1.5,
       ),
-      bodyMedium: GoogleFonts.plusJakartaSans(
-        fontSize: 14,
-        fontWeight: FontWeight.w500,
-        color: ink,
-        height: 1.45,
-      ),
-      bodySmall: GoogleFonts.plusJakartaSans(
+      bodySmall: GoogleFonts.inter(
         fontSize: 12.5,
-        fontWeight: FontWeight.w500,
+        fontWeight: FontWeight.w400,
         color: muted,
-        height: 1.35,
+        height: 1.4,
       ),
-      labelLarge: GoogleFonts.fredoka(
-        fontSize: 14.5,
+      labelLarge: GoogleFonts.inter(
+        fontSize: 14,
         fontWeight: FontWeight.w600,
+        letterSpacing: -0.1,
         color: ink,
       ),
-      labelMedium: GoogleFonts.plusJakartaSans(
+      labelMedium: GoogleFonts.inter(
         fontSize: 12,
-        fontWeight: FontWeight.w700,
+        fontWeight: FontWeight.w600,
         color: muted,
+        fontFeatures: const [FontFeature.tabularFigures()],
       ),
     );
   }
