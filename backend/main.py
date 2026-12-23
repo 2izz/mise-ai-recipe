@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from extractor import extract_video_data
+from extractor import VideoBlockedError, extract_video_data
 from gemini_client import extract_recipe_with_gemini
 
 logging.basicConfig(level=logging.INFO)
@@ -20,8 +20,8 @@ logger = logging.getLogger("mise_ai.backend")
 
 app = FastAPI(
     title="Mise AI Video Recipe Extractor",
-    version="1.0.0",
-    description="Extracts metadata, subtitles, and audio from TikTok, YouTube, and Instagram Reels via yt-dlp and structures recipes with Gemini API.",
+    version="1.1.0",
+    description="Extracts metadata and captions from public TikTok, YouTube, and Instagram Reels via yt-dlp and structures recipes with auto-discovered Gemini Flash models.",
 )
 
 app.add_middleware(
@@ -46,7 +46,8 @@ class ExtractVideoMetadata(BaseModel):
     platform: str
     durationSeconds: int
     hasSubtitles: bool
-    hasAudio: bool
+    hasDescription: bool
+    modelUsed: str
     warnings: list[str] = Field(default_factory=list)
     extractorNote: str
 
@@ -82,21 +83,36 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             detail="Gemini API key is required. Add your key in the app Settings tab or set GEMINI_API_KEY on the backend.",
         )
 
-    # Run yt-dlp extraction off the async event loop
+    # Lightweight metadata + subtitle fetch via yt-dlp (no heavy video download)
     try:
-        video_data = await asyncio.to_thread(extract_video_data, url, True)
+        video_data = await asyncio.to_thread(extract_video_data, url)
+    except VideoBlockedError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unexpected yt-dlp error")
         raise HTTPException(
-            status_code=502,
-            detail=f"Video extraction failed: {exc}",
+            status_code=422,
+            detail=(
+                "Could not read this video link from the server. "
+                "Please copy the video caption/description and paste it into Text Import instead. "
+                f"({exc})"
+            ),
         ) from exc
 
-    # Call Gemini Structured Output API using x-goog-api-key header
+    if not video_data.has_usable_text():
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "No readable video caption, description, or subtitles were found for this link. "
+                "Please paste the recipe text or caption into the Text Import tab instead."
+            ),
+        )
+
+    # Call Gemini with model auto-discovery & fallback retries
     try:
-        recipe_json = await extract_recipe_with_gemini(video_data, api_key)
+        recipe_json, model_used = await extract_recipe_with_gemini(video_data, api_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
@@ -107,13 +123,13 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
         ) from exc
 
     sources_used = []
-    if video_data.audio_bytes:
-        sources_used.append("audio")
     if video_data.timestamped_subtitles:
         sources_used.append("subtitles")
     if video_data.description:
-        sources_used.append("caption")
-    source_summary = " + ".join(sources_used) if sources_used else "video metadata"
+        sources_used.append("description")
+    if not sources_used:
+        sources_used.append("metadata")
+    source_summary = " + ".join(sources_used)
 
     return ExtractVideoResponse(
         recipe=recipe_json,
@@ -121,8 +137,9 @@ async def extract_video(payload: ExtractVideoRequest) -> ExtractVideoResponse:
             platform=video_data.platform,
             durationSeconds=video_data.duration_seconds,
             hasSubtitles=bool(video_data.timestamped_subtitles),
-            hasAudio=bool(video_data.audio_bytes),
+            hasDescription=bool(video_data.description),
+            modelUsed=model_used,
             warnings=video_data.warnings,
-            extractorNote=f"Extracted via yt-dlp ({source_summary}) & Gemini 3.5 Flash-Lite!",
+            extractorNote=f"Extracted via yt-dlp ({source_summary}) & {model_used}!",
         ),
     )

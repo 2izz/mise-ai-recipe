@@ -220,6 +220,92 @@ Instructions:
         ),
       );
     });
+
+    test('auto-discovers flash models, retries 503, and falls back to next model', () async {
+      var liteCalls = 0;
+      Map<String, dynamic>? lastGenConfig;
+
+      final mockClient = MockClient((request) async {
+        final url = request.url.toString();
+        if (url.contains('/v1beta/models?')) {
+          return http.Response(
+            jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-3.5-flash-lite',
+                  'supportedGenerationMethods': ['generateContent'],
+                },
+                {
+                  'name': 'models/gemini-2.5-flash',
+                  'supportedGenerationMethods': ['generateContent'],
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        final reqBody = jsonDecode(request.body) as Map<String, dynamic>;
+        lastGenConfig = Map<String, dynamic>.from(reqBody['generationConfig'] as Map);
+
+        if (url.contains('gemini-3.5-flash-lite:generateContent')) {
+          liteCalls++;
+          return http.Response('{"error":{"message":"Unavailable"}}', 503);
+        }
+        if (url.contains('gemini-2.5-flash:generateContent')) {
+          return http.Response(
+            jsonEncode({
+              'candidates': [
+                {
+                  'finishReason': 'STOP',
+                  'content': {
+                    'parts': [
+                      {'thought': true, 'text': 'Reasoning...'},
+                      {
+                        'text': jsonEncode({
+                          'title': 'Butter Garlic Pasta',
+                          'subtitle': 'Silky quick pasta',
+                          'prepMinutes': 5,
+                          'cookMinutes': 10,
+                          'difficulty': 'easy',
+                          'servings': 2,
+                          'categories': ['Pasta', 'Quick Meals'],
+                          'ingredients': [
+                            {'name': 'Spaghetti', 'quantity': 8, 'unit': 'oz', 'grams': 225, 'aisle': 'Pantry'},
+                          ],
+                          'steps': [
+                            {'stepNumber': 1, 'title': 'Boil', 'instruction': 'Boil pasta 9 minutes.'},
+                          ],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final service = GeminiRecipeService(
+        client: mockClient,
+        retryDelay: Duration.zero,
+      );
+      final result = await service.importFromRawText(
+        rawText: 'Butter garlic pasta: 8 oz spaghetti, 2 tbsp butter. Boil 9 min.',
+        apiKey: 'FAKE_KEY',
+        simulateLatency: false,
+      );
+
+      expect(liteCalls, 3);
+      expect(result.usedLiveGemini, isTrue);
+      expect(result.modelUsed, 'gemini-2.5-flash');
+      expect(result.recipe.title, 'Butter Garlic Pasta');
+      expect(lastGenConfig?['maxOutputTokens'], 4096);
+      expect(lastGenConfig?.containsKey('thinkingConfig'), isFalse);
+      expect(lastGenConfig?.containsKey('responseSchema'), isFalse);
+    });
   });
 
   group('Visual Makeover, Splash Screen & Desktop Frame', () {
@@ -487,6 +573,11 @@ Instructions:
         // Let extraction complete
         await tester.pump(const Duration(milliseconds: 2500));
         await tester.pumpAndSettle();
+
+        // Fallback preview shows an amber warning icon (never a green checkmark)
+        expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.check_circle_rounded), findsNothing);
+        expect(find.text('Offline Fallback Preview'), findsOneWidget);
 
         expect(find.text('Save & Open Recipe'), findsOneWidget);
         await tester.tap(find.text('Save & Open Recipe'));

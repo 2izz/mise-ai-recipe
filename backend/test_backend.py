@@ -11,8 +11,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main as backend_main
-from extractor import ExtractedVideoData, detect_platform, parse_subtitles_to_timestamped_lines
-from gemini_client import extract_recipe_with_gemini
+from extractor import (
+    ExtractedVideoData,
+    VideoBlockedError,
+    detect_platform,
+    parse_subtitles_to_timestamped_lines,
+)
+from gemini_client import (
+    clear_model_cache,
+    extract_recipe_from_text_with_gemini,
+    extract_recipe_with_gemini,
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_cache() -> None:
+    clear_model_cache()
 
 
 def test_detect_platform_and_vtt_subtitle_parser() -> None:
@@ -48,7 +62,7 @@ def test_health_endpoint() -> None:
     assert "yt_dlp_version" in body
 
 
-def test_extract_video_validation_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_extract_video_validation_and_blocked_422(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     client = TestClient(backend_main.app)
 
@@ -62,13 +76,28 @@ def test_extract_video_validation_errors(monkeypatch: pytest.MonkeyPatch) -> Non
     assert missing_key.status_code == 400
     assert "Gemini API key" in missing_key.json()["detail"]
 
+    # Cloud-IP block must return 422 and advise Text Import (never send blank text to Gemini)
+    with patch.object(
+        backend_main,
+        "extract_video_data",
+        side_effect=VideoBlockedError(
+            "TikTok blocked server access from the cloud IP. Please paste into Text Import."
+        ),
+    ):
+        blocked = client.post(
+            "/extract-video",
+            json={"url": "https://www.tiktok.com/@chef/video/999", "api_key": "KEY"},
+        )
+    assert blocked.status_code == 422
+    assert "Text Import" in blocked.json()["detail"]
+
 
 @pytest.mark.anyio
-async def test_gemini_client_uses_x_goog_api_key_and_attaches_audio() -> None:
-    captured_headers: dict[str, str] = {}
-    captured_body: dict[str, Any] = {}
+async def test_auto_discovery_retries_503_and_falls_back_to_next_flash_model() -> None:
+    called_urls: list[str] = []
+    captured_gen_configs: list[dict[str, Any]] = []
 
-    sample_gemini_recipe = {
+    sample_recipe = {
         "title": "5-Minute Garlic Chili Udon",
         "subtitle": "Chewy udon tossed in sizzling garlic chili oil.",
         "coverEmoji": "🍜",
@@ -77,46 +106,132 @@ async def test_gemini_client_uses_x_goog_api_key_and_attaches_audio() -> None:
         "difficulty": "easy",
         "servings": 2,
         "servingUnit": "bowls",
-        "categories": ["Quick Meals", "Asian", "Noodles"],
+        "categories": ["Quick Meals", "Asian"],
         "ingredients": [
-            {
-                "name": "Fresh udon noodles",
-                "quantity": 2,
-                "unit": "packs",
-                "grams": 400,
-                "aisle": "International",
-                "substitutions": [
-                    {"name": "Ramen noodles", "ratio": "1:1", "note": "Boil 2 min less."}
-                ],
-            }
+            {"name": "Fresh udon noodles", "quantity": 2, "unit": "packs", "grams": 400, "aisle": "International"}
         ],
         "steps": [
             {
                 "stepNumber": 1,
-                "title": "Blanch Udon Noodles",
-                "instruction": "Boil {{amt:2|packs|400|fresh udon noodles}} for 2 minutes.",
+                "title": "Boil Udon",
+                "instruction": "Boil {{amt:2|packs|400|fresh udon}} for 2 minutes.",
                 "timestampStartSeconds": 2,
                 "timestampEndSeconds": 18,
-                "timestampCaption": "Loosening udon in boiling water",
-                "visualCue": "Strands separate cleanly without breaking.",
-                "timers": [
-                    {"label": "Boil Udon", "durationSeconds": 120, "triggerCue": "2 minutes"}
-                ],
+                "timers": [{"label": "Boil Udon", "durationSeconds": 120}],
             }
         ],
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
-        captured_headers.update(dict(request.headers))
-        captured_body.update(json.loads(request.content.decode("utf-8")))
+        url_str = str(request.url)
+        called_urls.append(url_str)
+
+        if "/v1beta/models?" in url_str or url_str.endswith("/v1beta/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "models/gemini-3.5-flash-lite",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                        {
+                            "name": "models/gemini-2.5-flash",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                        {
+                            "name": "models/gemini-2.5-flash-image",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                    ]
+                },
+            )
+
+        body = json.loads(request.content.decode("utf-8"))
+        captured_gen_configs.append(body["generationConfig"])
+
+        # First model fails with 503 UNAVAILABLE on all 3 attempts (initial + 2 retries)
+        if "gemini-3.5-flash-lite:generateContent" in url_str:
+            return httpx.Response(503, json={"error": {"message": "Model overloaded"}})
+
+        # Fallback model succeeds with a thought part + fenced JSON
+        if "gemini-2.5-flash:generateContent" in url_str:
+            assert request.headers.get("x-goog-api-key") == "TEST_KEY"
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": "Thinking about udon..."},
+                                    {"text": f"```json\n{json.dumps(sample_recipe)}\n```"},
+                                ]
+                            },
+                        }
+                    ]
+                },
+            )
+
+        return httpx.Response(404, text="not found")
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as mock_http:
+        video = ExtractedVideoData(
+            url="https://www.youtube.com/watch?v=demo123",
+            platform="youtube",
+            title="Garlic Chili Udon",
+            creator="Chef Demo",
+            description="Quick 5 minute garlic chili udon with 2 packs udon noodles",
+            thumbnail_url="https://example.com/udon.jpg",
+            duration_seconds=45,
+            timestamped_subtitles="[0:02-0:18] Boil udon for 2 minutes",
+        )
+        recipe, model_used = await extract_recipe_with_gemini(
+            video,
+            api_key="TEST_KEY",
+            http_client=mock_http,
+            retry_delay_seconds=0,
+        )
+
+    # 3 attempts on gemini-3.5-flash-lite (initial + 2 retries), then fallback to gemini-2.5-flash
+    lite_calls = [u for u in called_urls if "gemini-3.5-flash-lite:generateContent" in u]
+    assert len(lite_calls) == 3
+    assert model_used == "gemini-2.5-flash"
+    assert recipe["title"] == "5-Minute Garlic Chili Udon"
+    assert recipe["ingredients"][0]["grams"] == 400.0
+
+    # Verify clean generationConfig (NO thinkingConfig, NO responseSchema)
+    for cfg in captured_gen_configs:
+        assert cfg["maxOutputTokens"] == 4096
+        assert cfg["responseMimeType"] == "application/json"
+        assert "thinkingConfig" not in cfg
+        assert "responseSchema" not in cfg
+
+
+@pytest.mark.anyio
+async def test_rejects_incomplete_or_empty_payload_with_diagnostics() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/v1beta/models?" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "models/gemini-3.5-flash-lite",
+                            "supportedGenerationMethods": ["generateContent"],
+                        }
+                    ]
+                },
+            )
         return httpx.Response(
             200,
             json={
                 "candidates": [
                     {
-                        "content": {
-                            "parts": [{"text": json.dumps(sample_gemini_recipe)}]
-                        }
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"thought": True, "text": "only thoughts"}]},
                     }
                 ]
             },
@@ -124,39 +239,17 @@ async def test_gemini_client_uses_x_goog_api_key_and_attaches_audio() -> None:
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport) as mock_http:
-        video = ExtractedVideoData(
-            url="https://www.tiktok.com/@chef/video/123456",
-            platform="tiktok",
-            title="Garlic Chili Udon",
-            creator="@chef",
-            description="Quick udon recipe!",
-            thumbnail_url="https://example.com/udon.jpg",
-            duration_seconds=45,
-            timestamped_subtitles="[0:02-0:18] Boil udon for 2 minutes",
-            audio_bytes=b"FAKE_M4A_AUDIO_BYTES",
-            audio_mime_type="audio/mp4",
-        )
-        recipe = await extract_recipe_with_gemini(
-            video,
-            api_key="TEST_SECRET_KEY",
-            http_client=mock_http,
-        )
+        with pytest.raises(RuntimeError) as exc_info:
+            await extract_recipe_from_text_with_gemini(
+                "Pasta with butter and garlic",
+                api_key="TEST_KEY",
+                http_client=mock_http,
+                retry_delay_seconds=0,
+            )
 
-    # Assert exact x-goog-api-key header (and not in query string)
-    assert captured_headers.get("x-goog-api-key") == "TEST_SECRET_KEY"
-    # Assert audio inline_data was included alongside text prompt
-    parts = captured_body["contents"][0]["parts"]
-    assert len(parts) == 2
-    assert parts[1]["inline_data"]["mime_type"] == "audio/mp4"
-
-    # Assert Flutter Recipe.fromJson schema compliance
-    assert recipe["title"] == "5-Minute Garlic Chili Udon"
-    assert recipe["coverImageUrl"] == "https://example.com/udon.jpg"
-    assert recipe["sourceType"] == "tiktok"
-    assert recipe["ingredients"][0]["grams"] == 400.0
-    assert recipe["steps"][0]["timestamp"]["startSeconds"] == 2
-    assert recipe["steps"][0]["timestamp"]["endSeconds"] == 18
-    assert recipe["steps"][0]["timers"][0]["durationSeconds"] == 120
+    msg = str(exc_info.value)
+    assert "empty recipe payload" in msg
+    assert "finishReason=MAX_TOKENS" in msg
 
 
 def test_extract_video_endpoint_end_to_end() -> None:
@@ -165,12 +258,10 @@ def test_extract_video_endpoint_end_to_end() -> None:
         platform="youtube",
         title="Crispy Smash Potatoes",
         creator="Chef Demo",
-        description="Crispy potatoes in 20 mins",
+        description="Crispy potatoes in 20 mins with olive oil and rosemary",
         thumbnail_url="https://example.com/potato.jpg",
         duration_seconds=55,
         timestamped_subtitles="[0:00-0:15] Boil baby potatoes",
-        audio_bytes=b"AUDIO",
-        audio_mime_type="audio/mp4",
     )
     fake_recipe = {
         "id": "rec_test_1",
@@ -199,7 +290,11 @@ def test_extract_video_endpoint_end_to_end() -> None:
 
     with (
         patch.object(backend_main, "extract_video_data", return_value=fake_video),
-        patch.object(backend_main, "extract_recipe_with_gemini", return_value=fake_recipe),
+        patch.object(
+            backend_main,
+            "extract_recipe_with_gemini",
+            return_value=(fake_recipe, "gemini-2.5-flash"),
+        ),
     ):
         client = TestClient(backend_main.app)
         res = client.post(
@@ -214,116 +309,6 @@ def test_extract_video_endpoint_end_to_end() -> None:
     body = res.json()
     assert body["recipe"]["title"] == "Crispy Smash Potatoes"
     assert body["metadata"]["platform"] == "youtube"
-    assert body["metadata"]["hasAudio"] is True
+    assert body["metadata"]["modelUsed"] == "gemini-2.5-flash"
     assert body["metadata"]["hasSubtitles"] is True
-
-
-@pytest.mark.anyio
-async def test_gemini_client_skips_thought_parts_and_uses_valid_config() -> None:
-    captured_body: dict[str, Any] = {}
-    sample_recipe = {
-        "title": "Matcha Pancake Stack",
-        "subtitle": "Fluffy café soufflé pancakes.",
-        "coverEmoji": "🥞",
-        "prepMinutes": 10,
-        "cookMinutes": 10,
-        "difficulty": "medium",
-        "servings": 2,
-        "servingUnit": "stacks",
-        "categories": ["Baking", "Desserts"],
-        "ingredients": [
-            {"name": "Cake flour", "quantity": 0.5, "unit": "cup", "grams": 60, "aisle": "Baking"}
-        ],
-        "steps": [
-            {
-                "stepNumber": 1,
-                "title": "Fold Batter",
-                "instruction": "Fold {{amt:0.5|cup|60|cake flour}} gently.",
-                "timestampStartSeconds": 0,
-                "timestampEndSeconds": 12,
-                "timers": [],
-            }
-        ],
-    }
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured_body.update(json.loads(request.content.decode("utf-8")))
-        return httpx.Response(
-            200,
-            json={
-                "candidates": [
-                    {
-                        "finishReason": "STOP",
-                        "content": {
-                            "parts": [
-                                {"thought": True, "text": "Let me analyze the video recipe carefully..."},
-                                {"text": json.dumps(sample_recipe)},
-                            ]
-                        },
-                    }
-                ]
-            },
-        )
-
-    transport = httpx.MockTransport(handler)
-    async with httpx.AsyncClient(transport=transport) as mock_http:
-        video = ExtractedVideoData(
-            url="https://www.tiktok.com/@cafe/video/777",
-            platform="tiktok",
-            title="Matcha Pancakes",
-            creator="@cafe",
-        )
-        recipe = await extract_recipe_with_gemini(video, api_key="KEY", http_client=mock_http)
-
-    gen_cfg = captured_body["generationConfig"]
-    assert gen_cfg["maxOutputTokens"] == 4096
-    assert "thinkingConfig" not in gen_cfg
-    assert recipe["title"] == "Matcha Pancake Stack"
-
-    # Verify responseSchema strictly uses standard Gemini-supported keys only
-    allowed_keys = {"type", "properties", "required", "items", "description"}
-
-    def assert_valid_schema(node: dict[str, Any]) -> None:
-        assert set(node.keys()).issubset(allowed_keys), f"Unexpected schema keys: {set(node.keys()) - allowed_keys}"
-        if "properties" in node:
-            for child in node["properties"].values():
-                assert_valid_schema(child)
-        if "items" in node:
-            assert_valid_schema(node["items"])
-
-    assert_valid_schema(gen_cfg["responseSchema"])
-
-
-@pytest.mark.anyio
-async def test_gemini_client_empty_payload_includes_finish_reason_and_ytdlp_context() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "candidates": [
-                    {
-                        "finishReason": "MAX_TOKENS",
-                        "content": {
-                            "parts": [
-                                {"thought": True, "text": "Thinking ran out of tokens..."},
-                            ]
-                        },
-                    }
-                ]
-            },
-        )
-
-    transport = httpx.MockTransport(handler)
-    async with httpx.AsyncClient(transport=transport) as mock_http:
-        video = ExtractedVideoData(
-            url="https://www.instagram.com/reel/ABC/",
-            platform="instagram",
-            warnings=["Audio download unavailable"],
-        )
-        with pytest.raises(RuntimeError) as exc_info:
-            await extract_recipe_with_gemini(video, api_key="KEY", http_client=mock_http)
-
-    msg = str(exc_info.value)
-    assert "empty recipe payload" in msg
-    assert "finishReason=MAX_TOKENS" in msg
-    assert "Audio download unavailable" in msg
+    assert body["metadata"]["hasDescription"] is True

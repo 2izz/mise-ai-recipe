@@ -38,12 +38,16 @@ class RecipeImportResult {
   final Recipe recipe;
   final bool usedLiveGemini;
   final bool usedBackendExtractor;
+  final bool wasPlatformBlocked;
+  final String? modelUsed;
   final String statusNote;
 
   const RecipeImportResult({
     required this.recipe,
     required this.usedLiveGemini,
     this.usedBackendExtractor = false,
+    this.wasPlatformBlocked = false,
+    this.modelUsed,
     required this.statusNote,
   });
 }
@@ -163,10 +167,36 @@ class GeminiRecipeService {
 
   final http.Client _client;
   final VideoTranscriptExtractor _transcriptExtractor;
+  final Duration retryDelay;
+
+  static const List<String> _defaultFlashFallbacks = [
+    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
+    'gemini-flash-latest',
+  ];
+
+  static const List<String> _excludedModelTokens = [
+    'image',
+    'audio',
+    'tts',
+    'live',
+    'embedding',
+    'aqa',
+    'robotics',
+    'computer-use',
+    'banana',
+    'veo',
+    'imagen',
+  ];
+
+  final Map<String, ({DateTime fetchedAt, List<String> models})> _modelCache = {};
 
   GeminiRecipeService({
     http.Client? client,
     VideoTranscriptExtractor? transcriptExtractor,
+    this.retryDelay = const Duration(seconds: 2),
   })  : _client = client ?? http.Client(),
         _transcriptExtractor =
             transcriptExtractor ?? VideoTranscriptExtractor(client: client);
@@ -224,6 +254,7 @@ class GeminiRecipeService {
 
     // 1. Primary path: Real FastAPI yt-dlp + Gemini backend (POST /extract-video)
     String? backendFailureNote;
+    var platformBlocked = false;
     if (base.isNotEmpty) {
       try {
         final endpoint = Uri.parse('$base/extract-video');
@@ -249,13 +280,15 @@ class GeminiRecipeService {
 
           onStageChanged?.call(ImportStage.mappingTimestamps);
           final recipe = Recipe.fromJson(recipeMap);
+          final modelUsed = meta['modelUsed']?.toString();
           return RecipeImportResult(
             recipe: recipe,
             usedLiveGemini: true,
             usedBackendExtractor: true,
+            modelUsed: modelUsed,
             statusNote: (meta['extractorNote']?.toString().isNotEmpty == true)
                 ? meta['extractorNote'].toString()
-                : 'Extracted via yt-dlp backend & Gemini 3.5 Flash-Lite ✨',
+                : 'Extracted via yt-dlp backend & ${modelUsed ?? 'Gemini Flash'} ✨',
           );
         } else {
           String detail = 'HTTP ${res.statusCode}';
@@ -264,11 +297,27 @@ class GeminiRecipeService {
             if (err['detail'] != null) detail = err['detail'].toString();
           } catch (_) {}
           backendFailureNote = detail;
+          if (res.statusCode == 422) {
+            platformBlocked = true;
+          }
         }
       } catch (_) {
         backendFailureNote =
-            'Backend at $base unreachable (run start_backend.bat for real yt-dlp audio extraction)';
+            'Backend at $base unreachable (start backend or check Backend Server URL in Settings)';
       }
+    }
+
+    // If the backend explicitly reported a 422 platform block / zero text,
+    // do NOT send blank text to Gemini — surface the clear guidance immediately.
+    if (platformBlocked && backendFailureNote != null) {
+      onStageChanged?.call(ImportStage.mappingTimestamps);
+      final videoCtx = await _transcriptExtractor.extractFromUrl(url);
+      return RecipeImportResult(
+        recipe: _buildOfflineVideoRecipe(videoCtx),
+        usedLiveGemini: false,
+        wasPlatformBlocked: true,
+        statusNote: backendFailureNote,
+      );
     }
 
     // 2. Fallback path: Lightweight oEmbed + direct Gemini API (or offline preview)
@@ -280,7 +329,7 @@ class GeminiRecipeService {
     onStageChanged?.call(ImportStage.extractingIngredients);
     if (effectiveKey.isNotEmpty) {
       try {
-        final recipe = await _callGeminiStructuredOutput(
+        final (recipe, modelUsed) = await _callGeminiStructuredOutput(
           apiKey: effectiveKey,
           prompt: _buildVideoExtractionPrompt(videoCtx),
           sourceType: videoCtx.sourceType,
@@ -292,9 +341,10 @@ class GeminiRecipeService {
         return RecipeImportResult(
           recipe: recipe,
           usedLiveGemini: true,
+          modelUsed: modelUsed,
           statusNote: backendFailureNote != null
-              ? 'Extracted with Gemini 3.5 Flash-Lite directly ($backendFailureNote).'
-              : 'Extracted with Gemini 3.5 Flash-Lite structured output.',
+              ? 'Extracted directly with $modelUsed ($backendFailureNote).'
+              : 'Extracted with $modelUsed.',
         );
       } catch (e) {
         onStageChanged?.call(ImportStage.mappingTimestamps);
@@ -306,7 +356,7 @@ class GeminiRecipeService {
           recipe: fallback,
           usedLiveGemini: false,
           statusNote:
-              '${backendFailureNote ?? 'Gemini API unreachable ($e)'} — generated editable preview.',
+              '${backendFailureNote != null ? '$backendFailureNote • ' : ''}Gemini error: $e — showing editable offline preview.',
         );
       }
     }
@@ -325,7 +375,7 @@ class GeminiRecipeService {
       usedLiveGemini: false,
       statusNote: backendFailureNote != null
           ? '$backendFailureNote. Showing editable preview — add your Gemini API key in Settings.'
-          : 'Smart offline preview ready. Start start_backend.bat & add your Gemini API key in Settings for live video AI extraction.',
+          : 'Offline preview ready. Add your Gemini API key in Settings for live AI extraction.',
     );
   }
 
@@ -346,7 +396,7 @@ class GeminiRecipeService {
     onStageChanged?.call(ImportStage.extractingIngredients);
     if (effectiveKey.isNotEmpty) {
       try {
-        final recipe = await _callGeminiStructuredOutput(
+        final (recipe, modelUsed) = await _callGeminiStructuredOutput(
           apiKey: effectiveKey,
           prompt: _buildRawTextPrompt(rawText),
           sourceType: RecipeSourceType.textPaste,
@@ -355,7 +405,8 @@ class GeminiRecipeService {
         return RecipeImportResult(
           recipe: recipe,
           usedLiveGemini: true,
-          statusNote: 'Structured with Gemini 3.5 Flash-Lite.',
+          modelUsed: modelUsed,
+          statusNote: 'Structured with $modelUsed.',
         );
       } catch (e) {
         onStageChanged?.call(ImportStage.mappingTimestamps);
@@ -398,14 +449,22 @@ class GeminiRecipeService {
       }
       cleaned = lines.join('\n').trim();
     }
+    if (cleaned.isNotEmpty && !cleaned.startsWith('{')) {
+      final start = cleaned.indexOf('{');
+      final end = cleaned.lastIndexOf('}');
+      if (start != -1 && end > start) {
+        cleaned = cleaned.substring(start, end + 1).trim();
+      }
+    }
     return cleaned;
   }
 
   static String _formatGeminiDiagnostic(
     Map<String, dynamic> envelope,
     String rawBody,
-    String reason,
-  ) {
+    String reason, {
+    String? modelId,
+  }) {
     final candidates = envelope['candidates'] as List<dynamic>? ?? [];
     final first = candidates.isNotEmpty && candidates.first is Map
         ? Map<String, dynamic>.from(candidates.first as Map)
@@ -416,25 +475,29 @@ class GeminiRecipeService {
         : const <String, dynamic>{};
     final blockReason = feedback['blockReason']?.toString();
 
-    final details = <String>['finishReason=$finishReason'];
+    final details = <String>[
+      if (modelId != null) 'model=$modelId',
+      'finishReason=$finishReason',
+    ];
     if (blockReason != null && blockReason.isNotEmpty) {
       details.add('blockReason=$blockReason');
     }
     final normalizedBody = rawBody.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (normalizedBody.isNotEmpty) {
-      final snippet = normalizedBody.length > 350
-          ? normalizedBody.substring(0, 350)
+      final snippet = normalizedBody.length > 300
+          ? normalizedBody.substring(0, 300)
           : normalizedBody;
       details.add('body=$snippet');
     }
     return '$reason [${details.join(' | ')}]';
   }
 
-  /// Extracts concatenated non-thought JSON text from candidates[0].content.parts.
+  /// Extracts non-thought JSON text from candidates[0].content.parts.
   static String extractNonThoughtJsonText(
     Map<String, dynamic> envelope,
-    String rawBody,
-  ) {
+    String rawBody, {
+    String? modelId,
+  }) {
     final candidates = envelope['candidates'] as List<dynamic>? ?? [];
     if (candidates.isEmpty || candidates.first is! Map) {
       throw Exception(
@@ -442,6 +505,7 @@ class GeminiRecipeService {
           envelope,
           rawBody,
           'Gemini API returned no recipe candidates.',
+          modelId: modelId,
         ),
       );
     }
@@ -472,13 +536,89 @@ class GeminiRecipeService {
           envelope,
           rawBody,
           'Gemini API returned an empty recipe payload.',
+          modelId: modelId,
         ),
       );
     }
     return jsonText;
   }
 
-  Future<Recipe> _callGeminiStructuredOutput({
+  static int _rankFlashModel(String modelId) {
+    const preferred = [
+      'gemini-3.5-flash-lite',
+      'gemini-3.5-flash',
+      'gemini-3.0-flash-lite',
+      'gemini-3.0-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
+      'gemini-2.0-flash-lite',
+      'gemini-2.0-flash',
+      'gemini-flash-lite-latest',
+      'gemini-flash-latest',
+    ];
+    final lower = modelId.toLowerCase();
+    final idx = preferred.indexOf(lower);
+    if (idx != -1) return idx;
+    if (lower.contains('flash-lite')) return 50;
+    if (!lower.contains('preview') && !lower.contains('exp')) return 60;
+    return 80;
+  }
+
+  /// Auto-discovers active `flash` models supporting `generateContent` for this key.
+  Future<List<String>> discoverFlashModels(String apiKey) async {
+    final cached = _modelCache[apiKey];
+    if (cached != null &&
+        DateTime.now().difference(cached.fetchedAt) < const Duration(minutes: 10)) {
+      return List<String>.from(cached.models);
+    }
+
+    final discovered = <String>[];
+    try {
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models?key=${Uri.encodeQueryComponent(apiKey)}&pageSize=100',
+      );
+      final res = await _client.get(uri).timeout(const Duration(seconds: 12));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final rawModels = data['models'] as List<dynamic>? ?? [];
+        for (final item in rawModels) {
+          if (item is! Map) continue;
+          final methods = (item['supportedGenerationMethods'] as List<dynamic>? ?? [])
+              .map((e) => e.toString())
+              .toList();
+          if (!methods.contains('generateContent')) continue;
+          final rawName = (item['name'] ?? '').toString();
+          final modelId = rawName.startsWith('models/')
+              ? rawName.substring('models/'.length).trim()
+              : rawName.trim();
+          final lower = modelId.toLowerCase();
+          if (!lower.contains('flash')) continue;
+          if (_excludedModelTokens.any((tok) => lower.contains(tok))) continue;
+          if (modelId.isNotEmpty && !discovered.contains(modelId)) {
+            discovered.add(modelId);
+          }
+        }
+      }
+    } catch (_) {
+      // Fall back to curated defaults cleanly
+    }
+
+    List<String> ordered;
+    if (discovered.isNotEmpty) {
+      discovered.sort((a, b) {
+        final rankDiff = _rankFlashModel(a).compareTo(_rankFlashModel(b));
+        return rankDiff != 0 ? rankDiff : a.compareTo(b);
+      });
+      ordered = discovered.take(6).toList();
+    } else {
+      ordered = List<String>.from(_defaultFlashFallbacks);
+    }
+
+    _modelCache[apiKey] = (fetchedAt: DateTime.now(), models: ordered);
+    return List<String>.from(ordered);
+  }
+
+  Future<(Recipe, String)> _callGeminiStructuredOutput({
     required String apiKey,
     required String prompt,
     required RecipeSourceType sourceType,
@@ -487,9 +627,8 @@ class GeminiRecipeService {
     String? fallbackCoverUrl,
     void Function()? onMappingStage,
   }) async {
-    final uri = Uri.parse(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
-    );
+    final models = await discoverFlashModels(apiKey);
+    final errors = <String>[];
 
     final body = {
       'contents': [
@@ -501,57 +640,148 @@ class GeminiRecipeService {
         },
       ],
       'generationConfig': {
-        'temperature': 0.25,
+        'temperature': 0.2,
         'maxOutputTokens': 4096,
         'responseMimeType': 'application/json',
-        'responseSchema': _geminiRecipeJsonSchema(),
       },
     };
+    final encodedBody = jsonEncode(body);
+    final headers = {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    };
 
-    final response = await _client
-        .post(
-          uri,
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 45));
-
-    onMappingStage?.call();
-
-    if (response.statusCode != 200) {
-      final snippet = response.body.length > 300
-          ? response.body.substring(0, 300)
-          : response.body;
-      throw Exception('HTTP ${response.statusCode}: $snippet');
-    }
-
-    final envelope = jsonDecode(response.body) as Map<String, dynamic>;
-    final jsonText = extractNonThoughtJsonText(envelope, response.body);
-
-    Map<String, dynamic> parsed;
-    try {
-      parsed = jsonDecode(jsonText) as Map<String, dynamic>;
-    } catch (e) {
-      throw Exception(
-        _formatGeminiDiagnostic(
-          envelope,
-          response.body,
-          'Gemini API returned invalid JSON ($e).',
-        ),
+    for (final modelId in models) {
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent',
       );
+
+      for (var attempt = 0; attempt <= 2; attempt++) {
+        http.Response response;
+        try {
+          response = await _client
+              .post(uri, headers: headers, body: encodedBody)
+              .timeout(const Duration(seconds: 45));
+        } catch (e) {
+          errors.add('$modelId attempt ${attempt + 1}: $e');
+          if (attempt < 2) {
+            if (retryDelay > Duration.zero) await Future<void>.delayed(retryDelay);
+            continue;
+          }
+          break;
+        }
+
+        final status = response.statusCode;
+        if (status == 401 || status == 403) {
+          throw Exception('API key rejected (HTTP $status)');
+        }
+
+        if (status == 503 || status == 429) {
+          errors.add('$modelId HTTP $status (attempt ${attempt + 1})');
+          if (attempt < 2) {
+            if (retryDelay > Duration.zero) await Future<void>.delayed(retryDelay);
+            continue;
+          }
+          break;
+        }
+
+        if (status != 200) {
+          final snippet = response.body.length > 160
+              ? response.body.substring(0, 160)
+              : response.body;
+          errors.add('$modelId HTTP $status: $snippet');
+          break; // Switch immediately to next fallback model (e.g. on 404/400)
+        }
+
+        try {
+          final envelope = jsonDecode(response.body) as Map<String, dynamic>;
+          final jsonText = extractNonThoughtJsonText(
+            envelope,
+            response.body,
+            modelId: modelId,
+          );
+          final parsed = jsonDecode(jsonText) as Map<String, dynamic>;
+          final title = (parsed['title'] ?? '').toString().trim();
+          final rawIngs = parsed['ingredients'];
+          final rawSteps = parsed['steps'];
+          if (title.isEmpty ||
+              rawIngs is! List ||
+              rawIngs.isEmpty ||
+              rawSteps is! List ||
+              rawSteps.isEmpty) {
+            errors.add('$modelId returned incomplete JSON (missing title/ingredients/steps)');
+            break;
+          }
+
+          onMappingStage?.call();
+          final recipe = _mapGeminiJsonToRecipe(
+            parsed,
+            sourceType: sourceType,
+            sourceUrl: sourceUrl,
+            sourceCreator: sourceCreator,
+            fallbackCoverUrl: fallbackCoverUrl,
+          );
+          return (recipe, modelId);
+        } catch (e) {
+          errors.add('$modelId parse error: $e');
+          break; // Try next fallback model
+        }
+      }
     }
 
-    return _mapGeminiJsonToRecipe(
-      parsed,
-      sourceType: sourceType,
-      sourceUrl: sourceUrl,
-      sourceCreator: sourceCreator,
-      fallbackCoverUrl: fallbackCoverUrl,
-    );
+    final summary = errors.length > 3 ? errors.sublist(errors.length - 3) : errors;
+    throw Exception('All Gemini flash models failed (${summary.join(' ; ')})');
   }
+
+  static const String _promptJsonContract = '''
+Return ONLY a valid JSON object (no markdown fences, no commentary) with this exact structure:
+{
+  "title": "Dish Title",
+  "subtitle": "One-sentence description",
+  "coverEmoji": "🍳",
+  "prepMinutes": 10,
+  "cookMinutes": 15,
+  "difficulty": "easy",
+  "servings": 2,
+  "servingUnit": "servings",
+  "categories": ["Quick Meals", "Chicken"],
+  "personalNotes": "Optional note",
+  "ingredients": [
+    {
+      "name": "Ingredient name",
+      "quantity": 1,
+      "unit": "cup",
+      "grams": 120,
+      "aisle": "Pantry",
+      "prepNote": "optional prep",
+      "substitutions": [
+        {"name": "Swap", "ratio": "1:1", "note": "Short tip"}
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "stepNumber": 1,
+      "title": "Step Headline",
+      "instruction": "Cook {{amt:1|cup|120|ingredient}} for 5 minutes.",
+      "chefTip": "Optional tip",
+      "timestampStartSeconds": 0,
+      "timestampEndSeconds": 15,
+      "timestampCaption": "Short clip label",
+      "visualCue": "Texture or color cue",
+      "timers": [
+        {"label": "Cook", "durationSeconds": 300, "triggerCue": "5 minutes"}
+      ]
+    }
+  ]
+}
+Strict rules:
+- `title`, `ingredients` (non-empty array), and `steps` (non-empty array) are required.
+- `difficulty` must be "easy", "medium", or "hard".
+- Compute accurate `grams` equivalents for every ingredient.
+- Wrap inline ingredient amounts in step `instruction` as `{{amt:<number>|<unit>|<grams>|<short label>}}`.
+- Detect any waiting, resting, chilling, simmering, searing, boiling, frying, or baking durations into `timers` (seconds).
+''';
 
   String _buildVideoExtractionPrompt(ExtractedVideoContext ctx) {
     return '''
@@ -560,19 +790,10 @@ Source platform: ${ctx.sourceType.label}
 Video URL: ${ctx.url}
 Title hint: ${ctx.titleHint.isEmpty ? '(derive from URL/content)' : ctx.titleHint}
 Creator: ${ctx.creatorHint}
-Transcript: ${ctx.transcriptText.isEmpty ? '(not provided — infer realistic detailed recipe matching the title/URL)' : ctx.transcriptText}
+Transcript: ${ctx.transcriptText.isEmpty ? '(not provided)' : ctx.transcriptText}
 Caption/Description: ${ctx.captionText}
 
-Extract a complete, cookable recipe following the exact JSON schema:
-- Compute accurate gram equivalents (`grams`) for every ingredient.
-- Provide 1–2 practical `substitutions` for key ingredients.
-- Auto-assign 2–4 concise `categories` (e.g., Quick Meals, Baking, Chicken, Desserts, Pasta, High-Protein, Vegetarian).
-- Inside each step's `instruction`, wrap exact ingredient quantities using this exact inline token syntax:
-  `{{amt:<number>|<unit>|<grams>|<short ingredient label>}}`
-  Example: `Whisk {{amt:1.5|cups|180|all-purpose flour}} with {{amt:2|tbsp|25|sugar}}.`
-- Map each step to realistic sequential video `timestampStartSeconds` and `timestampEndSeconds` with a short `visualCue`.
-- Whenever a step mentions resting, simmering, searing, marinating, chilling, or baking durations, emit an entry in `timers`.
-''';
+$_promptJsonContract''';
   }
 
   String _buildRawTextPrompt(String rawText) {
@@ -583,104 +804,8 @@ Raw input text:
 $rawText
 """
 
-Rules:
-- Extract title, appealing 1-line subtitle, prepMinutes, cookMinutes, difficulty (easy/medium/hard), servings.
-- Auto-tag 2–4 concise categories (e.g., Baking, Quick Meals, Chicken, Desserts, Pasta, Seafood).
-- List every ingredient with numeric quantity, unit, accurate `grams` equivalent, grocery `aisle`, and helpful `substitutions`.
-- Write clean numbered steps. Inside each step's `instruction`, wrap exact ingredient amounts using:
-  `{{amt:<number>|<unit>|<grams>|<short ingredient label>}}`
-- Detect every waiting, simmering, resting, chilling, frying, or baking duration and include it in `timers` (in seconds).
-''';
+$_promptJsonContract''';
   }
-
-  Map<String, dynamic> _geminiRecipeJsonSchema() => {
-        'type': 'OBJECT',
-        'properties': {
-          'title': {'type': 'STRING'},
-          'subtitle': {'type': 'STRING'},
-          'coverEmoji': {'type': 'STRING'},
-          'prepMinutes': {'type': 'INTEGER'},
-          'cookMinutes': {'type': 'INTEGER'},
-          'difficulty': {
-            'type': 'STRING',
-            'description': 'Recipe difficulty level: easy, medium, or hard.',
-          },
-          'servings': {'type': 'INTEGER'},
-          'servingUnit': {'type': 'STRING'},
-          'categories': {
-            'type': 'ARRAY',
-            'items': {'type': 'STRING'},
-          },
-          'personalNotes': {'type': 'STRING'},
-          'ingredients': {
-            'type': 'ARRAY',
-            'items': {
-              'type': 'OBJECT',
-              'properties': {
-                'name': {'type': 'STRING'},
-                'quantity': {'type': 'NUMBER'},
-                'unit': {'type': 'STRING'},
-                'grams': {'type': 'NUMBER'},
-                'aisle': {'type': 'STRING'},
-                'prepNote': {'type': 'STRING'},
-                'substitutions': {
-                  'type': 'ARRAY',
-                  'items': {
-                    'type': 'OBJECT',
-                    'properties': {
-                      'name': {'type': 'STRING'},
-                      'ratio': {'type': 'STRING'},
-                      'note': {'type': 'STRING'},
-                    },
-                    'required': ['name', 'ratio', 'note'],
-                  },
-                },
-              },
-              'required': ['name', 'quantity', 'unit', 'grams', 'aisle'],
-            },
-          },
-          'steps': {
-            'type': 'ARRAY',
-            'items': {
-              'type': 'OBJECT',
-              'properties': {
-                'stepNumber': {'type': 'INTEGER'},
-                'title': {'type': 'STRING'},
-                'instruction': {'type': 'STRING'},
-                'chefTip': {'type': 'STRING'},
-                'timestampStartSeconds': {'type': 'INTEGER'},
-                'timestampEndSeconds': {'type': 'INTEGER'},
-                'timestampCaption': {'type': 'STRING'},
-                'visualCue': {'type': 'STRING'},
-                'timers': {
-                  'type': 'ARRAY',
-                  'items': {
-                    'type': 'OBJECT',
-                    'properties': {
-                      'label': {'type': 'STRING'},
-                      'durationSeconds': {'type': 'INTEGER'},
-                      'triggerCue': {'type': 'STRING'},
-                    },
-                    'required': ['label', 'durationSeconds'],
-                  },
-                },
-              },
-              'required': ['stepNumber', 'title', 'instruction'],
-            },
-          },
-        },
-        'required': [
-          'title',
-          'subtitle',
-          'prepMinutes',
-          'cookMinutes',
-          'difficulty',
-          'servings',
-          'categories',
-          'ingredients',
-          'steps',
-        ],
-      };
 
   Recipe _mapGeminiJsonToRecipe(
     Map<String, dynamic> data, {

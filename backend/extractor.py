@@ -1,25 +1,60 @@
-"""Video metadata, subtitle/caption, and audio extractor powered by yt-dlp.
+"""Hardened video metadata & subtitle/caption extractor powered by yt-dlp.
 
-Supports public TikTok, YouTube Shorts/Videos, Instagram Reels, and other
-yt-dlp supported video links without requiring login or ffmpeg.
+Extracts title, full description/caption, uploader, thumbnail, chapters, and
+any available subtitles/captions WITHOUT downloading heavy video/audio files.
+Clearly detects cloud-IP blocks or empty text and raises VideoBlockedError so
+the API returns HTTP 422 and never sends blank text to Gemini.
 """
 
 from __future__ import annotations
 
 import logging
-import mimetypes
 import re
-import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
+import httpx
 import yt_dlp
 
 logger = logging.getLogger("mise_ai.extractor")
 
-# Cap audio download size so Gemini uploads stay fast and lightweight.
-MAX_AUDIO_BYTES = 20 * 1024 * 1024
+GENERIC_TITLES = {
+    "",
+    "tiktok",
+    "instagram",
+    "youtube",
+    "video",
+    "reel",
+    "reels",
+    "shorts",
+    "untitled",
+    "post",
+    "watch",
+}
+
+BLOCK_ERROR_PATTERNS = (
+    "sign in",
+    "login",
+    "log in",
+    "cookies",
+    "403",
+    "429",
+    "forbidden",
+    "blocked",
+    "captcha",
+    "rate-limit",
+    "rate limit",
+    "unable to extract",
+    "empty media response",
+    "not available",
+    "private",
+    "confirm you're not a bot",
+    "confirm you\u2019re not a bot",
+)
+
+
+class VideoBlockedError(ValueError):
+    """Raised when a platform blocks server access or yields zero usable text."""
 
 
 @dataclass
@@ -32,10 +67,44 @@ class ExtractedVideoData:
     thumbnail_url: str | None = None
     duration_seconds: int = 0
     chapters: list[dict[str, Any]] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
     timestamped_subtitles: str = ""
-    audio_bytes: bytes | None = None
-    audio_mime_type: str | None = None
     warnings: list[str] = field(default_factory=list)
+
+    def combined_text(self) -> str:
+        """Combines all non-empty metadata, captions, chapters, and subtitles."""
+        sections: list[str] = []
+        if self.title and self.title.strip().lower() not in GENERIC_TITLES:
+            sections.append(f"Title: {self.title.strip()}")
+        if self.creator:
+            sections.append(f"Creator: {self.creator.strip()}")
+        if self.description.strip():
+            sections.append(f"Description / Caption:\n{self.description.strip()[:4500]}")
+        if self.chapters:
+            chapter_lines = [
+                f"- [{format_mmss(ch['start_time'])}-{format_mmss(ch['end_time'])}] {ch['title']}"
+                for ch in self.chapters
+                if ch.get("title")
+            ]
+            if chapter_lines:
+                sections.append("Chapters:\n" + "\n".join(chapter_lines))
+        if self.tags:
+            sections.append("Tags: " + ", ".join(self.tags[:15]))
+        if self.timestamped_subtitles.strip():
+            sections.append(f"Subtitles / Captions:\n{self.timestamped_subtitles.strip()}")
+        return "\n\n".join(sections).strip()
+
+    def has_usable_text(self) -> bool:
+        """Returns True only if we extracted meaningful text for Gemini to parse."""
+        has_subs = len(self.timestamped_subtitles.strip()) >= 15
+        has_desc = len(self.description.strip()) >= 15
+        clean_title = self.title.strip()
+        has_real_title = (
+            len(clean_title) >= 6
+            and clean_title.lower() not in GENERIC_TITLES
+            and not clean_title.lower().startswith("video by ")
+        )
+        return has_subs or has_desc or has_real_title
 
 
 def detect_platform(url: str) -> str:
@@ -49,13 +118,21 @@ def detect_platform(url: str) -> str:
     return "webVideo"
 
 
+def platform_display_name(platform: str) -> str:
+    return {
+        "tiktok": "TikTok",
+        "youtube": "YouTube",
+        "instagram": "Instagram",
+        "webVideo": "This video platform",
+    }.get(platform, "This video platform")
+
+
 def format_mmss(seconds: float | int) -> str:
     sec = max(0, int(round(seconds)))
     return f"{sec // 60}:{sec % 60:02d}"
 
 
 def _parse_vtt_timestamp(ts: str) -> int:
-    """Converts '00:01:12.340' or '01:12.340' into whole seconds."""
     cleaned = ts.strip().replace(",", ".")
     parts = cleaned.split(":")
     try:
@@ -69,12 +146,7 @@ def _parse_vtt_timestamp(ts: str) -> int:
 
 
 def parse_subtitles_to_timestamped_lines(raw_subtitle_text: str) -> str:
-    """Parses WebVTT or SRT subtitle files into deduplicated timestamped lines.
-
-    Example output:
-      [0:03-0:08] Pat one pound of chicken thighs completely dry
-      [0:09-0:15] Coat every piece in half a cup of cornstarch
-    """
+    """Parses WebVTT or SRT subtitle files into deduplicated timestamped lines."""
     lines = raw_subtitle_text.replace("\r\n", "\n").split("\n")
     time_re = re.compile(
         r"(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}"
@@ -99,7 +171,6 @@ def parse_subtitles_to_timestamped_lines(raw_subtitle_text: str) -> str:
                 i += 1
             joined = " ".join(text_parts).strip()
             if joined:
-                # Deduplicate overlapping auto-caption rolling lines
                 if cues and cues[-1][2].lower() == joined.lower():
                     prev_start, _, prev_text = cues[-1]
                     cues[-1] = (prev_start, max(cues[-1][1], end_s), prev_text)
@@ -112,26 +183,7 @@ def parse_subtitles_to_timestamped_lines(raw_subtitle_text: str) -> str:
         f"[{format_mmss(start)}-{format_mmss(end)}] {text}"
         for start, end, text in cues
     ]
-    # Keep prompt compact for very long videos
-    return "\n".join(formatted[:220])
-
-
-def _guess_audio_mime(path: Path) -> str:
-    ext = path.suffix.lower()
-    mapping = {
-        ".m4a": "audio/mp4",
-        ".mp3": "audio/mpeg",
-        ".wav": "audio/wav",
-        ".ogg": "audio/ogg",
-        ".opus": "audio/ogg",
-        ".webm": "audio/webm",
-        ".aac": "audio/aac",
-        ".mp4": "video/mp4",
-    }
-    if ext in mapping:
-        return mapping[ext]
-    guessed, _ = mimetypes.guess_type(str(path))
-    return guessed or "audio/mp4"
+    return "\n".join(formatted[:240])
 
 
 def _pick_best_thumbnail(info: dict[str, Any]) -> str | None:
@@ -161,117 +213,112 @@ def _pick_creator(info: dict[str, Any], platform: str) -> str:
     }.get(platform, "Video Creator")
 
 
-def extract_video_data(url: str, download_audio: bool = True) -> ExtractedVideoData:
-    """Fetches video metadata, subtitles/auto-captions, and audio via yt-dlp.
+def _pick_single_subtitle_url(info: dict[str, Any]) -> str | None:
+    """Picks at most ONE best English VTT/SRT subtitle URL (avoids wildcard 429 storms)."""
+    preferred_langs = ("en", "en-US", "en-GB", "en-orig")
+    for source_key in ("subtitles", "automatic_captions"):
+        tracks = info.get(source_key)
+        if not isinstance(tracks, dict):
+            continue
+        for lang in preferred_langs:
+            formats = tracks.get(lang)
+            if not isinstance(formats, list):
+                continue
+            for wanted_ext in ("vtt", "srt"):
+                for fmt in formats:
+                    if isinstance(fmt, dict) and fmt.get("ext") == wanted_ext and fmt.get("url"):
+                        return str(fmt["url"])
+    return None
 
-    Uses a temporary workspace that is automatically cleaned up after reading
-    subtitles and audio bytes into memory.
+
+def extract_video_data(url: str) -> ExtractedVideoData:
+    """Fetches lightweight video metadata & up to ONE English caption track via yt-dlp.
+
+    Never downloads heavy video/audio streams, and never aborts if subtitle
+    fetching is rate-limited when title/description metadata is already present.
+    Raises VideoBlockedError (mapped to HTTP 422) if the platform blocks access
+    or returns zero usable text.
     """
     clean_url = url.strip()
     platform = detect_platform(clean_url)
+    plat_name = platform_display_name(platform)
     result = ExtractedVideoData(url=clean_url, platform=platform)
 
-    with tempfile.TemporaryDirectory(prefix="mise_ytdlp_") as tmp_dir:
-        tmp_path = Path(tmp_dir)
+    # Step 1: Metadata-only extraction (download=False, fast & resilient)
+    meta_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": 15,
+        "retries": 2,
+        "ignoreerrors": False,
+    }
 
-        # Step 1: Extract metadata + download subtitles (no login, no ffmpeg needed)
-        meta_opts: dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "noplaylist": True,
-            "writesubtitles": True,
-            "writeautomaticsub": True,
-            "subtitleslangs": ["en", "en-US", "en-GB", "en-orig"],
-            "subtitlesformat": "vtt/srt/best",
-            "outtmpl": str(tmp_path / "media.%(ext)s"),
-            "socket_timeout": 15,
-            "retries": 2,
-        }
-
-        try:
-            with yt_dlp.YoutubeDL(meta_opts) as ydl:
-                info = ydl.extract_info(clean_url, download=True)
-        except yt_dlp.utils.DownloadError as exc:
-            raise ValueError(
-                f"Could not access this video URL via yt-dlp. Make sure the link is public. ({exc})"
+    try:
+        with yt_dlp.YoutubeDL(meta_opts) as ydl:
+            info = ydl.extract_info(clean_url, download=False)
+    except yt_dlp.utils.DownloadError as exc:
+        err_lower = str(exc).lower()
+        if any(pat in err_lower for pat in BLOCK_ERROR_PATTERNS):
+            raise VideoBlockedError(
+                f"{plat_name} blocked server access from the cloud IP (or requires login). "
+                "Please copy the video caption/description and paste it into the Text Import tab instead."
             ) from exc
+        raise VideoBlockedError(
+            f"Could not extract video details from {plat_name}. "
+            "Please copy the video caption/description and paste it into the Text Import tab instead. "
+            f"(Details: {str(exc)[:180]})"
+        ) from exc
 
-        if not isinstance(info, dict):
-            raise ValueError("yt-dlp did not return video metadata for this URL.")
-
-        result.title = str(info.get("title") or info.get("fulltitle") or "").strip()
-        result.creator = _pick_creator(info, platform)
-        result.description = str(info.get("description") or "").strip()
-        result.thumbnail_url = _pick_best_thumbnail(info)
-        result.duration_seconds = int(info.get("duration") or 0)
-
-        raw_chapters = info.get("chapters") or []
-        if isinstance(raw_chapters, list):
-            for ch in raw_chapters[:25]:
-                if isinstance(ch, dict):
-                    result.chapters.append(
-                        {
-                            "title": str(ch.get("title") or ""),
-                            "start_time": int(ch.get("start_time") or 0),
-                            "end_time": int(ch.get("end_time") or 0),
-                        }
-                    )
-
-        # Read any downloaded subtitle files (.vtt / .srt)
-        sub_files = sorted(
-            list(tmp_path.glob("*.vtt")) + list(tmp_path.glob("*.srt")),
-            key=lambda p: p.stat().st_size,
-            reverse=True,
+    if not isinstance(info, dict):
+        raise VideoBlockedError(
+            f"{plat_name} blocked server access or returned empty metadata. "
+            "Please copy the video caption/description and paste it into the Text Import tab instead."
         )
-        if sub_files:
-            try:
-                raw_sub = sub_files[0].read_text(encoding="utf-8", errors="ignore")
-                result.timestamped_subtitles = parse_subtitles_to_timestamped_lines(raw_sub)
-            except OSError as exc:
-                result.warnings.append(f"Subtitle read skipped: {exc}")
 
-        # Step 2: Download lightweight audio track (or compact mp4 when audio isn't split)
-        # No FFmpeg postprocessing required — Gemini accepts m4a/webm/mp3/mp4 natively!
-        if download_audio:
-            audio_opts: dict[str, Any] = {
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "format": (
-                    "bestaudio[ext=m4a][filesize<18M]/"
-                    "bestaudio[ext=mp3][filesize<18M]/"
-                    "bestaudio[ext=webm][filesize<18M]/"
-                    "bestaudio[filesize<18M]/"
-                    "worst[ext=mp4][filesize<18M]/"
-                    "bestaudio/best[filesize<20M]/best"
-                ),
-                "max_filesize": MAX_AUDIO_BYTES,
-                "outtmpl": str(tmp_path / "audio.%(ext)s"),
-                "socket_timeout": 20,
-                "retries": 2,
-            }
-            try:
-                with yt_dlp.YoutubeDL(audio_opts) as ydl:
-                    ydl.download([clean_url])
+    result.title = str(info.get("title") or info.get("fulltitle") or "").strip()
+    result.creator = _pick_creator(info, platform)
+    result.description = str(info.get("description") or "").strip()
+    result.thumbnail_url = _pick_best_thumbnail(info)
+    result.duration_seconds = int(info.get("duration") or 0)
 
-                media_candidates = [
-                    p
-                    for p in tmp_path.glob("audio.*")
-                    if p.suffix.lower() not in (".vtt", ".srt", ".json", ".part", ".ytdl")
-                ]
-                if media_candidates:
-                    chosen = media_candidates[0]
-                    size = chosen.stat().st_size
-                    if 0 < size <= MAX_AUDIO_BYTES:
-                        result.audio_bytes = chosen.read_bytes()
-                        result.audio_mime_type = _guess_audio_mime(chosen)
-                    else:
-                        result.warnings.append(
-                            "Audio track exceeded 20 MB limit; relying on description & subtitles."
-                        )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Audio download failed, continuing with metadata/subtitles: %s", exc)
-                result.warnings.append(f"Audio download unavailable ({exc}); used metadata/captions.")
+    raw_tags = info.get("tags") or []
+    if isinstance(raw_tags, list):
+        result.tags = [str(t).strip() for t in raw_tags if str(t).strip()][:15]
+
+    raw_chapters = info.get("chapters") or []
+    if isinstance(raw_chapters, list):
+        for ch in raw_chapters[:25]:
+            if isinstance(ch, dict):
+                result.chapters.append(
+                    {
+                        "title": str(ch.get("title") or ""),
+                        "start_time": int(ch.get("start_time") or 0),
+                        "end_time": int(ch.get("end_time") or 0),
+                    }
+                )
+
+    # Step 2: Best-effort fetch of ONE single English subtitle file (non-fatal on 429)
+    sub_url = _pick_single_subtitle_url(info)
+    if sub_url:
+        try:
+            resp = httpx.get(sub_url, timeout=10.0, follow_redirects=True)
+            if resp.status_code == 200 and resp.text.strip():
+                result.timestamped_subtitles = parse_subtitles_to_timestamped_lines(resp.text)
+            else:
+                result.warnings.append(
+                    f"Subtitle fetch returned HTTP {resp.status_code}; using title and description."
+                )
+        except Exception as exc:  # noqa: BLE001
+            result.warnings.append(f"Subtitle fetch skipped ({type(exc).__name__}); using title and description.")
+    else:
+        result.warnings.append("No subtitle track available; using title and description.")
+
+    if not result.has_usable_text():
+        raise VideoBlockedError(
+            f"{plat_name} blocked server access or returned zero readable caption/subtitle text. "
+            "Please copy the video caption or ingredients and paste them into the Text Import tab instead."
+        )
 
     return result

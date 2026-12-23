@@ -463,6 +463,28 @@ Instructions:
     final recipe = result.recipe;
     final timerCount = recipe.steps.fold<int>(0, (s, step) => s + step.timers.length);
     final clipCount = recipe.steps.where((s) => s.timestamp != null).length;
+    final isWarningFallback = !result.usedLiveGemini;
+
+    final bannerBg = isWarningFallback
+        ? (result.wasPlatformBlocked
+            ? AppTheme.coral.withValues(alpha: 0.14)
+            : const Color(0xFFF59E0B).withValues(alpha: 0.16))
+        : theme.colorScheme.secondary.withValues(alpha: 0.14);
+    final bannerBorder = isWarningFallback
+        ? (result.wasPlatformBlocked
+            ? AppTheme.coral.withValues(alpha: 0.45)
+            : const Color(0xFFD97706).withValues(alpha: 0.45))
+        : theme.colorScheme.secondary.withValues(alpha: 0.35);
+    final bannerIcon = isWarningFallback
+        ? (result.wasPlatformBlocked
+            ? Icons.error_outline_rounded
+            : Icons.warning_amber_rounded)
+        : Icons.check_circle_rounded;
+    final bannerColor = isWarningFallback
+        ? (result.wasPlatformBlocked
+            ? AppTheme.coralDeep
+            : const Color(0xFFD97706))
+        : theme.colorScheme.secondary;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -470,22 +492,63 @@ Instructions:
         Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: theme.colorScheme.secondary.withValues(alpha: 0.12),
-            borderRadius: BorderRadius.circular(14),
+            color: bannerBg,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: bannerBorder),
           ),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(Icons.check_circle_rounded, color: theme.colorScheme.secondary),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  result.statusNote,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(bannerIcon, color: bannerColor, size: 22),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (isWarningFallback)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 2),
+                            child: Text(
+                              result.wasPlatformBlocked
+                                  ? 'Platform Blocked Video Extraction'
+                                  : 'Offline Fallback Preview',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: bannerColor,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        Text(
+                          result.statusNote,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurface,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (isWarningFallback && _tabIndex == 0) ...[
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    onPressed: () {
+                      setState(() {
+                        _result = null;
+                        _tabIndex = 1;
+                      });
+                    },
+                    icon: const Icon(Icons.notes_rounded, size: 16),
+                    label: const Text('Paste Caption in Text Import'),
                   ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
